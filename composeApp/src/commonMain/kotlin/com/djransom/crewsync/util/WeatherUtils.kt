@@ -65,23 +65,42 @@ private data class Coordinates(val latitude: Double, val longitude: Double)
 @Serializable
 private data class GeocodeFunctionResponse(val lat: Double? = null, val lon: Double? = null)
 
+// Addresses and NWS grid lookups don't change, so they're looked up once per run of the app.
+// The wall screen refreshes the weather every 15 minutes; with these it goes straight to NWS and
+// never calls our geocode Cloud Function again.
+private val coordinateCache = mutableMapOf<String, Coordinates>()
+private val pointsCache = mutableMapOf<Coordinates, NwsPointsProperties>()
+
 private suspend fun geocodeAddress(address: String): Coordinates? {
+    coordinateCache[address]?.let { return it }
     val response: GeocodeFunctionResponse = weatherHttpClient
         .get(GEOCODE_FUNCTION_URL) {
             parameter("address", address)
         }.body()
     val lat = response.lat ?: return null
     val lon = response.lon ?: return null
-    return Coordinates(latitude = lat, longitude = lon)
+    return Coordinates(latitude = lat, longitude = lon).also { coordinateCache[address] = it }
 }
 
 @Serializable
 private data class NwsPointsResponse(val properties: NwsPointsProperties)
 
 @Serializable
-private data class NwsPointsProperties(val forecast: String)
+private data class NwsPointsProperties(val forecast: String, val radarStation: String? = null, val observationStations: String? = null)
 
-private suspend fun fetchNwsForecastUrl(coordinates: Coordinates): String? {
+/** The NWS radar station that covers the address (e.g. KAPX for Bear Lake), for the Radar home card. */
+suspend fun fetchRadarStation(address: String): String? {
+    if (address.isBlank()) return null
+    return try {
+        val coordinates = geocodeAddress(address) ?: return null
+        fetchNwsPoints(coordinates).radarStation?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private suspend fun fetchNwsPoints(coordinates: Coordinates): NwsPointsProperties {
+    pointsCache[coordinates]?.let { return it }
     // NWS asks that coordinates be rounded to 4 decimal places.
     val lat = (kotlin.math.round(coordinates.latitude * 10000) / 10000)
     val lon = (kotlin.math.round(coordinates.longitude * 10000) / 10000)
@@ -89,8 +108,58 @@ private suspend fun fetchNwsForecastUrl(coordinates: Coordinates): String? {
         .get("https://api.weather.gov/points/$lat,$lon") {
             trySetNwsUserAgent()
         }.body()
-    return response.properties.forecast
+    return response.properties.also { pointsCache[coordinates] = it }
 }
+
+/** What a weather station near the job site is actually reading right now. */
+data class CurrentConditions(val tempF: Int, val windMph: Int?, val conditions: String, val station: String)
+
+@Serializable private data class NwsStationsResponse(val features: List<NwsStationFeature> = emptyList())
+@Serializable private data class NwsStationFeature(val id: String, val properties: NwsStationProps? = null)
+@Serializable private data class NwsStationProps(val stationIdentifier: String? = null)
+@Serializable private data class NwsObservationResponse(val properties: NwsObservation? = null)
+@Serializable private data class NwsObservation(
+    val timestamp: String? = null,
+    val textDescription: String? = null,
+    val temperature: NwsValue? = null,
+    val windSpeed: NwsValue? = null
+)
+@Serializable private data class NwsValue(val value: Double? = null)
+
+private val stationsCache = mutableMapOf<String, List<NwsStationFeature>>()
+
+/**
+ * The latest reading from the nearest NWS station that has reported in the last 2½ hours (the
+ * same rule the Daily Log's 7/noon/4 readings use), or null. Live data, not a forecast.
+ */
+suspend fun fetchCurrentConditions(address: String): CurrentConditions? {
+    if (address.isBlank()) return null
+    return try {
+        val coordinates = geocodeAddress(address) ?: return null
+        val stationsUrl = fetchNwsPoints(coordinates).observationStations ?: return null
+        val stations = stationsCache[stationsUrl] ?: weatherHttpClient.get(stationsUrl) { trySetNwsUserAgent() }
+            .body<NwsStationsResponse>().features.also { stationsCache[stationsUrl] = it }
+        for (st in stations.take(3)) {
+            val o = runCatching {
+                weatherHttpClient.get("${st.id}/observations/latest") { trySetNwsUserAgent() }.body<NwsObservationResponse>().properties
+            }.getOrNull() ?: continue
+            val c = o.temperature?.value ?: continue
+            val ageMin = o.timestamp?.let { runCatching { (kotlin.time.Clock.System.now() - kotlin.time.Instant.parse(it)).inWholeMinutes }.getOrNull() }
+            if (ageMin != null && ageMin > 150) continue // station hasn't reported lately
+            return CurrentConditions(
+                tempF = kotlin.math.round(c * 9 / 5 + 32).toInt(),
+                windMph = o.windSpeed?.value?.let { kotlin.math.round(it * 0.621371).toInt() },
+                conditions = o.textDescription.orEmpty(),
+                station = st.properties?.stationIdentifier.orEmpty()
+            )
+        }
+        null
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private suspend fun fetchNwsForecastUrl(coordinates: Coordinates): String? = fetchNwsPoints(coordinates).forecast
 
 @Serializable
 private data class NwsForecastResponse(val properties: NwsForecastProperties)

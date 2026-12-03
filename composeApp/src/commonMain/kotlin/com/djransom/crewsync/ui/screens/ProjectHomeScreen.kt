@@ -6,10 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -18,7 +18,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,6 +36,19 @@ import com.djransom.crewsync.data.model.*
 import com.djransom.crewsync.util.*
 import kotlinx.datetime.*
 import kotlin.time.Clock
+
+/** The home cards in the order the project saved them, with the cards added since that order was
+ * stored tacked on (Notes, Daily Log, Schedule at the end; Radar at the front, where the big
+ * screen wants it). The same list drives the layout and the move/drag handlers, so an index in
+ * one is an index in the other. */
+fun homeCardOrder(project: Project): List<String> {
+    var order = project.cardOrder
+    if ("Notes" !in order) order = order + "Notes"
+    if ("Daily Log" !in order) order = order + "Daily Log"
+    if ("Schedule" !in order) order = order + "Schedule"
+    if ("Radar" !in order) order = listOf("Radar") + order
+    return order
+}
 
 @Composable
 fun ProjectHomeScreen(
@@ -45,24 +66,158 @@ fun ProjectHomeScreen(
     onResizeCard: (String, String) -> Unit,
     onNavigateToTab: (Int) -> Unit
 ) {
-    // Falls back to appending "Notes" for projects created before that card existed, since
-    // their stored cardOrder won't include it - new projects already get it via Project's
-    // default cardOrder.
-    val cardOrder = (if ("Notes" in project.cardOrder) project.cardOrder else project.cardOrder + "Notes")
-        .let { if ("Daily Log" in it) it else it + "Daily Log" } // same fallback for the Daily Log card
-        .let { if ("Schedule" in it) it else it + "Schedule" }   // and for the Schedule card
+    // Radar only lives on the desktop; everywhere else it drops out of the flow.
+    val cardOrder = homeCardOrder(project).filter { it != "Radar" || hasRadarCard }
     // Half-width by default for the short cards (the Dec 2026 layout); a size the project has saved wins.
     val defaultSizes = mapOf("Tasks" to "Small", "Calendar" to "Small", "Team" to "Small", "Files" to "Small", "Notes" to "Small")
     val cardSizes = defaultSizes + project.cardSizes
 
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        item(span = { GridItemSpan(2) }) {
+    // Drag and drop: where each card sits on screen (window coordinates), which one is being
+    // dragged, how far it has moved, and where the pointer is - the card under the pointer when
+    // it's let go is where the dragged card lands.
+    val cardBounds = remember { mutableStateMapOf<String, Rect>() }
+    var dragging by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    var pointer by remember { mutableStateOf(Offset.Zero) }
+    // Where the grid sits in the window, so a dropped Radar card can tell the left half from the right.
+    var gridBounds by remember { mutableStateOf(Rect.Zero) }
+    val latestResize by rememberUpdatedState(onResizeCard)
+    // For each card, the first card of the row it sits in on screen ("Radar" for the cards beside
+    // the Radar card). Radar dropped on a card starts that card's row rather than slotting in after
+    // the cards to its left, so dropping it on the top-right card puts it at the top.
+    val rowStartOf = remember { mutableMapOf<String, String>() }
+    fun targetUnder(d: String?) = d?.let { cardBounds.entries.firstOrNull { e -> e.key != it && e.value.contains(pointer) }?.key }
+    val dropTarget = targetUnder(dragging)
+    // Always the newest order and move handler, even when called from a drag that began on an
+    // earlier screen state (gesture handlers outlive recompositions).
+    val latestOrder by rememberUpdatedState(cardOrder)
+    val latestMove by rememberUpdatedState(onMoveCard)
+    fun endDrag() {
+        val from = dragging
+        val to = targetUnder(from)   // worked out at drop time, not from an old snapshot
+        dragging = null; dragOffset = Offset.Zero
+        // The Radar card on the wide layout sits to one side; dropping it in the left or right half picks the side.
+        if (from == "Radar" && gridBounds != Rect.Zero) {
+            val side = if (pointer.x > gridBounds.center.x) "Right" else "Left"
+            latestResize("Radar", side)
+        }
+        if (from != null && to != null) {
+            val landOn = if (from == "Radar") rowStartOf[to] ?: to else to
+            var delta = latestOrder.indexOf(landOn) - latestOrder.indexOf(from)
+            // Moving down, Radar goes just ahead of the row's first card so it starts that row.
+            if (from == "Radar" && delta > 0) delta -= 1
+            if (delta != 0) latestMove(from, delta)
+        }
+    }
+
+    @Composable
+    fun cardBody(cardId: String, modifier: Modifier = Modifier) {
+        val isDragged = dragging == cardId
+        Box(
+            modifier = modifier
+                .onGloballyPositioned { c -> cardBounds[cardId] = Rect(c.positionInWindow(), c.size.toSize()) }
+                .zIndex(if (isDragged) 2f else 0f)
+                .graphicsLayer {
+                    if (isDragged) { translationX = dragOffset.x; translationY = dragOffset.y; alpha = 0.9f; shadowElevation = 24f }
+                }
+        ) {
+            HomeCardWrapper(
+                title = t(cardId),
+                size = cardSizes[cardId] ?: "Large",
+                onMoveUp = { onMoveCard(cardId, -1) },
+                onMoveDown = { onMoveCard(cardId, 1) },
+                onResize = { newSize -> onResizeCard(cardId, newSize) },
+                isFirst = cardId == cardOrder.first(),
+                isLast = cardId == cardOrder.last(),
+                isDropTarget = dropTarget == cardId,
+                onDragStart = { start -> dragging = cardId; dragOffset = Offset.Zero; pointer = start },
+                onDrag = { by -> dragOffset += by; pointer += by },
+                onDragEnd = { endDrag() },
+                onHeaderClick = {
+                    val index = when(cardId) {
+                        "Calendar" -> 5
+                        "Tasks" -> 4
+                        "Chat" -> 3
+                        "Team" -> 1
+                        "Files" -> 2
+                        "Notes" -> 6
+                        "Daily Log" -> 7
+                        "Schedule" -> 8
+                        else -> 0
+                    }
+                    onNavigateToTab(index)
+                }
+            ) {
+                when (cardId) {
+                    "Weather" -> WeatherCard(project.location)
+                    "Radar" -> RadarCard(project.location, dailyLogs)
+                    "Calendar" -> CalendarSummaryCard(appointments, tasks)
+                    "Tasks" -> TasksSummaryCard(tasks)
+                    "Chat" -> ChatSummaryCard(messages, userMap, userPicMap)
+                    "Team" -> TeamSummaryCard(project.members, userPicMap)
+                    "Files" -> FilesSummaryCard(files)
+                    "Notes" -> NotesSummaryCard(notes)
+                    "Daily Log" -> DailyLogSummaryCard(dailyLogs, userMap)
+                    "Schedule" -> ScheduleSummaryCard(project, phases, tasks, appointments)
+                }
+            }
+        }
+    }
+
+    // The grid picks its column count from the width: 2 on a phone, 3 on a laptop, 4-5 on a big
+    // monitor, so a 40" screen isn't two 900 px cards. "Large" cards span two columns, "Small" one.
+    // Laid out as rows rather than a lazy grid so the cards in a row share a height.
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().onGloballyPositioned { gridBounds = Rect(it.positionInWindow(), it.size.toSize()) }) {
+        val columns = (maxWidth / 360.dp).toInt().coerceIn(2, 5)
+        val gap = 16.dp
+
+        // On a wide screen the Radar card stands two columns wide and two rows tall, on the left or
+        // the right (dropping it in that half picks the side; saved as its "size"), with the cards
+        // that follow it in the order packed in two rows beside it. Cards ahead of it in the order
+        // sit in full rows above. Narrower, it's an ordinary Large card in the flow.
+        val radarAside = hasRadarCard && "Radar" in cardOrder && columns >= 4
+        val radarRight = cardSizes["Radar"] == "Right"
+        fun spanOf(id: String) = if (id == "Radar" || (cardSizes[id] ?: "Large") == "Large") minOf(2, columns) else 1
+        // Pack cards into rows: a Large card takes 2 column units (never more than the row), Small takes 1.
+        fun pack(ids: List<String>, width: Int, maxRows: Int = Int.MAX_VALUE): Pair<List<List<Pair<String, Int>>>, List<String>> {
+            val rows = mutableListOf<MutableList<Pair<String, Int>>>()
+            var used = 0
+            var i = 0
+            while (i < ids.size) {
+                val id = ids[i]
+                val span = minOf(spanOf(id), width)
+                if (rows.isEmpty() || used + span > width) {
+                    if (rows.size >= maxRows) break
+                    rows += mutableListOf(id to span); used = span
+                } else { rows.last() += id to span; used += span }
+                i++
+            }
+            return rows to ids.drop(i)
+        }
+        val radarAt = cardOrder.indexOf("Radar")
+        val above = if (radarAside) pack(cardOrder.take(radarAt), columns).first else emptyList()
+        val (besideRadar, rest) = if (radarAside) pack(cardOrder.drop(radarAt + 1), columns - 2, maxRows = 2) else (emptyList<List<Pair<String, Int>>>() to cardOrder)
+        val rows = pack(rest, columns).first
+        rowStartOf.clear()
+        (above + rows).forEach { row -> row.forEach { (id, _) -> rowStartOf[id] = row.first().first } }
+        besideRadar.forEach { row -> row.forEach { (id, _) -> rowStartOf[id] = "Radar" } }
+
+        @Composable
+        fun packedRow(row: List<Pair<String, Int>>, width: Int) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(gap)
+            ) {
+                row.forEach { (id, span) -> cardBody(id, Modifier.weight(span.toFloat()).fillMaxHeight()) }
+                val filler = width - row.sumOf { it.second }
+                if (filler > 0) Spacer(modifier = Modifier.weight(filler.toFloat()))
+            }
+        }
+
+        Column(
+            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(gap)
+        ) {
             Column {
                 Text(
                     text = project.name,
@@ -88,50 +243,23 @@ fun ProjectHomeScreen(
                     )
                 }
             }
-        }
 
-        items(cardOrder, span = { cardId ->
-            val size = cardSizes[cardId] ?: "Large"
-            GridItemSpan(if (size == "Large") 2 else 1)
-        }) { cardId ->
-            HomeCardWrapper(
-                title = t(cardId),
-                size = cardSizes[cardId] ?: "Large",
-                onMoveUp = { onMoveCard(cardId, -1) },
-                onMoveDown = { onMoveCard(cardId, 1) },
-                onResize = { newSize -> onResizeCard(cardId, newSize) },
-                isFirst = cardId == cardOrder.first(),
-                isLast = cardId == cardOrder.last(),
-                onHeaderClick = {
-                    val index = when(cardId) {
-                        "Calendar" -> 5
-                        "Tasks" -> 4
-                        "Chat" -> 3
-                        "Team" -> 1
-                        "Files" -> 2
-                        "Notes" -> 6
-                        "Daily Log" -> 7
-                        "Schedule" -> 8
-                        else -> 0
+            if (radarAside) {
+                above.forEach { row -> packedRow(row, columns) }
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                    horizontalArrangement = Arrangement.spacedBy(gap)
+                ) {
+                    if (!radarRight) cardBody("Radar", Modifier.weight(2f).fillMaxHeight())
+                    Column(modifier = Modifier.weight((columns - 2).toFloat()), verticalArrangement = Arrangement.spacedBy(gap)) {
+                        besideRadar.forEach { row -> packedRow(row, columns - 2) }
                     }
-                    onNavigateToTab(index)
-                }
-            ) {
-                when (cardId) {
-                    "Weather" -> WeatherCard(project.location)
-                    "Calendar" -> CalendarSummaryCard(appointments, tasks)
-                    "Tasks" -> TasksSummaryCard(tasks)
-                    "Chat" -> ChatSummaryCard(messages, userMap, userPicMap)
-                    "Team" -> TeamSummaryCard(project.members, userPicMap)
-                    "Files" -> FilesSummaryCard(files)
-                    "Notes" -> NotesSummaryCard(notes)
-                    "Daily Log" -> DailyLogSummaryCard(dailyLogs, userMap)
-                    "Schedule" -> ScheduleSummaryCard(project, phases, tasks, appointments)
+                    if (radarRight) cardBody("Radar", Modifier.weight(2f).fillMaxHeight())
                 }
             }
+            rows.forEach { row -> packedRow(row, columns) }
+            Spacer(modifier = Modifier.height(32.dp))
         }
-        
-        item(span = { GridItemSpan(2) }) { Spacer(modifier = Modifier.height(32.dp)) }
     }
 }
 
@@ -144,34 +272,75 @@ fun HomeCardWrapper(
     onResize: (String) -> Unit,
     isFirst: Boolean,
     isLast: Boolean,
+    isDropTarget: Boolean = false,
+    onDragStart: (Offset) -> Unit = {},
+    onDrag: (Offset) -> Unit = {},
+    onDragEnd: () -> Unit = {},
     onHeaderClick: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    // White card on the tinted page, soft shadow, small-caps label as the header (the Dec 2026 slate look)
+    // The pointer handlers below are set up once per card and live across recompositions, so they
+    // call through these to reach the current callbacks instead of the ones from the first frame.
+    val dragStart by rememberUpdatedState(onDragStart)
+    val dragBy by rememberUpdatedState(onDrag)
+    val dragEnd by rememberUpdatedState(onDragEnd)
+    // White card on the tinted page, soft shadow, small-caps label as the header (the Dec 2026 slate look).
+    // A navy outline marks the card a dragged one is about to land on.
+    val outline = MaterialTheme.colorScheme.primary
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().fillMaxHeight()
+            .then(if (isDropTarget) Modifier.border(2.dp, outline, CardDefaults.shape) else Modifier),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column {
+            // Window-relative position of the header, so drag positions can be reported in window coordinates.
+            var headerOrigin by remember { mutableStateOf(Offset.Zero) }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onGloballyPositioned { headerOrigin = it.positionInWindow() }
                     .clickable { onHeaderClick() }
-                    .padding(start = 8.dp, end = 8.dp, top = 10.dp, bottom = 0.dp),
+                    // Press and hold anywhere on the header to pick the card up (touch or mouse)...
+                    .pointerInput(Unit) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { dragStart(headerOrigin + it) },
+                            onDrag = { change, by -> change.consume(); dragBy(by) },
+                            onDragEnd = { dragEnd() },
+                            onDragCancel = { dragEnd() }
+                        )
+                    }
+                    .padding(start = 4.dp, end = 8.dp, top = 10.dp, bottom = 0.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = title.uppercase(),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    letterSpacing = androidx.compose.ui.unit.TextUnit(0.6f, androidx.compose.ui.unit.TextUnitType.Sp),
-                    modifier = Modifier.padding(start = 8.dp)
-                )
-                // Resize / move controls stay quiet (outline grey) so the label reads clean
                 val quiet = MaterialTheme.colorScheme.outline
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // ...or grab the handle and drag straight away.
+                    Icon(
+                        Icons.Default.DragIndicator,
+                        contentDescription = t("Drag to move"),
+                        modifier = Modifier.size(18.dp)
+                            .pointerInput(Unit) {
+                                detectDragGestures(
+                                    onDragStart = { dragStart(headerOrigin + it) },
+                                    onDrag = { change, by -> change.consume(); dragBy(by) },
+                                    onDragEnd = { dragEnd() },
+                                    onDragCancel = { dragEnd() }
+                                )
+                            },
+                        tint = quiet
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = title.uppercase(),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        letterSpacing = androidx.compose.ui.unit.TextUnit(0.6f, androidx.compose.ui.unit.TextUnitType.Sp)
+                    )
+                }
+                // Resize / move controls stay quiet (outline grey) so the label reads clean
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { onResize(if (size == "Large") "Small" else "Large") }, modifier = Modifier.size(28.dp)) {
                         Icon(
@@ -200,18 +369,72 @@ fun HomeCardWrapper(
     }
 }
 
+/** The NWS radar loop for the station that covers the job site, with the day's logged readings under it. */
+@Composable
+fun RadarCard(location: String, dailyLogs: List<DailyLog>) {
+    var station by remember(location) { mutableStateOf<String?>(null) }
+    var looked by remember(location) { mutableStateOf(false) }
+    LaunchedEffect(location) {
+        station = fetchRadarStation(location)
+        looked = true
+    }
+    Column(modifier = Modifier.fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = true).heightIn(min = 300.dp)
+                .clip(MaterialTheme.shapes.medium)
+        ) {
+            when {
+                location.isBlank() -> Text(t("No project address set."), style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
+                station != null -> RadarLoop(radarLoopUrl(station!!), Modifier.fillMaxSize())
+                looked -> Text(t("Weather unavailable for this address."), style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
+                else -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(t("Loading weather…"), style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
+                }
+            }
+        }
+        // Live reading from the nearest station, refreshed every 15 minutes, then the day's logged readings.
+        var now by remember(location) { mutableStateOf<CurrentConditions?>(null) }
+        LaunchedEffect(location) {
+            while (true) {
+                fetchCurrentConditions(location)?.let { now = it }
+                kotlinx.coroutines.delay(15 * 60 * 1000L)
+            }
+        }
+        val todays = dailyLogs.firstOrNull { it.date == todayLogDate() }
+        val line = todays?.weatherLine().orEmpty()
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            now?.let { c ->
+                Text(
+                    t("Now") + " ${c.tempF}°" + (if (c.conditions.isNotBlank()) " ${c.conditions.lowercase()}" else "") + (c.windMph?.let { ", $it mph" } ?: ""),
+                    style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1
+                )
+                Text("  ·  ", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (line.isNotBlank()) Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            Spacer(Modifier.weight(1f))
+            if (station != null) Text("NWS $station", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
 @Composable
 fun WeatherCard(location: String) {
     var weather by remember(location) { mutableStateOf<LocalWeather?>(null) }
     var isLoading by remember(location) { mutableStateOf(true) }
     var failed by remember(location) { mutableStateOf(false) }
 
+    // Loads when the project opens, then refreshes every 15 minutes so a screen left up all day stays current.
     LaunchedEffect(location) {
         isLoading = true
         failed = false
-        weather = fetchLocalWeather(location)
-        failed = weather == null
-        isLoading = false
+        while (true) {
+            val fresh = fetchLocalWeather(location)
+            if (fresh != null) { weather = fresh; failed = false } else if (weather == null) failed = true
+            isLoading = false
+            kotlinx.coroutines.delay(15 * 60 * 1000L)
+        }
     }
 
     when {

@@ -376,7 +376,8 @@ fun ProjectDetailsScreen(
                             userMap = userMap,
                             userPicMap = userPicMap,
                             onMoveCard = { cardId, direction ->
-                                val currentOrder = project!!.cardOrder.toMutableList()
+                                // homeCardOrder so a card not yet in the saved order (Radar, Notes on old projects) can still move
+                                val currentOrder = homeCardOrder(project!!).toMutableList()
                                 val currentIndex = currentOrder.indexOf(cardId)
                                 val newIndex = currentIndex + direction
                                 if (newIndex in currentOrder.indices) {
