@@ -79,3 +79,18 @@ actual fun addToExternalCalendar(appointment: Appointment) {
 }
 
 actual val isTouchPlatform: Boolean = false
+
+
+// Web: a browser page can't hand an attachment to the mail program, so this opens the file in a
+// new tab, where it can be saved and attached. (TODO: navigator.share with files on phones.)
+actual suspend fun shareFileCopy(url: String, fileName: String, subject: String, body: String): Boolean {
+    window.open(url, "_blank")
+    return true
+}
+
+// A browser can't attach files to an email, so it opens one listing a link to each file.
+actual suspend fun shareFileCopies(files: List<Pair<String, String>>, subject: String, body: String): Boolean {
+    if (files.isEmpty()) return false
+    window.location.href = mailtoWithLinks(files, subject, body)
+    return true
+}

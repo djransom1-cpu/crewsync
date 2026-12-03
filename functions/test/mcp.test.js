@@ -210,12 +210,12 @@ async function main() {
   // ---- daily log ----
   r = await call("get_daily_log", { project: "Martin" }); assert.strictEqual(r.empty, true);
   r = await call("add_to_daily_log", { project: "Martin", crewOnSite: ["JR + 2 helpers - roofing", "Jeff, Ian, Owen - lanai"], workCompleted: ["East side roof dried in"], rawText: "JR and two guys roofed, east side dried in, my guys were on the lanai", source: "sierra" });
-  assert.deepStrictEqual(r.added.sort(), ["crewOnSite", "workCompleted"]); assert.strictEqual(r.crewOnSite.length, 2); assert.strictEqual(r.contributors[0], "dan@example.com");
+  assert.deepStrictEqual(r.added.sort(), ["crewOnSite", "workCompleted"]); assert.strictEqual(r.nowHas.crewOnSite, 2); assert.strictEqual(r.crewOnSite, undefined, "short reply, not the whole log"); assert.strictEqual(r.pdf, "none");
   const today = r.date; assert.match(today, /^\d{4}-\d{2}-\d{2}$/);
   r = await call("add_to_daily_log", { project: "Martin", workCompleted: ["east side roof dried in", "Lanai pocket door set"], issuesDelays: ["Waiting on meter can from Consumers"], notes: "Mike stopped by at 2." });
-  assert.strictEqual(r.workCompleted.length, 2, "dupe skipped case-insensitively"); assert.strictEqual(r.recentAdditions.length, 1);
-  r = await call("set_daily_log_section", { project: "Martin", section: "issuesDelays", lines: [] }); assert.deepStrictEqual(r.issuesDelays, []);
-  r = await call("get_daily_log", { project: "martin", date: today }); assert.strictEqual(r.notes, "Mike stopped by at 2."); assert.strictEqual(r.pdfUrl, undefined);
+  assert.strictEqual(r.nowHas.workCompleted, 2, "dupe skipped case-insensitively"); assert.strictEqual(r.notes, "yes");
+  r = await call("set_daily_log_section", { project: "Martin", section: "issuesDelays", lines: [] }); assert.strictEqual(r.replaced, "issuesDelays"); assert.strictEqual(r.nowHas.issuesDelays, undefined);
+  r = await call("get_daily_log", { project: "martin", date: today }); assert.strictEqual(r.notes, "Mike stopped by at 2."); assert.strictEqual(r.pdfUrl, undefined); assert.strictEqual(r.contributors[0], "dan@example.com"); assert.strictEqual(r.recentAdditions.length, 1); assert.deepStrictEqual(r.issuesDelays, []);
   r = await call("list_daily_logs", { project: "Martin" }); assert.strictEqual(r.count, 1); assert.strictEqual(r.days[0].pdf, "none");
   r = await call("daily_report_pdf", { project: "Martin" }); assert.strictEqual(r.rebuilt, true); assert(r.url.includes("daily_reports")); assert(r.fileName.startsWith("Daily Report - Martin - "));
   const pdfBytes = saved[`projects/pM/daily_reports/${today}.pdf`]; assert(pdfBytes && pdfBytes.length > 1500, "pdf rendered"); assert.strictEqual(pdfBytes.slice(0, 4).toString(), "%PDF");
@@ -240,7 +240,7 @@ async function main() {
   // a weekend: weather only, nobody wrote anything
   const sat = "2026-11-21"; await db.collection("projects").doc("pM").collection("dailyLogs").doc(sat).set({ weatherReadings: [{ slot: "morning", at: 1, tempF: 30, conditions: "Snow", windMph: 5, precip: true }], createdBy: "weather", createdAt: 1 });
   r = await call("get_daily_log", { project: "Martin", date: sat }); assert.strictEqual(r.noWorkLogged, true); assert.strictEqual(r.weather, "7 AM 30° snow");
-  r = await call("add_to_daily_log", { project: "Martin", date: "2026-11-10", workCompleted: ["Backdated entry"] }); assert.strictEqual(r.weatherReadings, undefined, "no made-up weather for past days");
+  r = await call("add_to_daily_log", { project: "Martin", date: "2026-11-10", workCompleted: ["Backdated entry"] }); r = await call("get_daily_log", { project: "Martin", date: "2026-11-10" }); assert.strictEqual(r.weatherReadings, undefined, "no made-up weather for past days");
   r = await call("daily_report_pdf", { project: "Martin", force: true }); require("fs").writeFileSync(require("path").join(__dirname, "last-daily-report.pdf"), saved[`projects/pM/daily_reports/${today}.pdf`]);
 
   r = await call("add_to_daily_log", { project: "Martin", date: "11/17/2026", workCompleted: ["x"] }); assert(r.error && /YYYY-MM-DD/.test(r.error));
@@ -793,6 +793,28 @@ async function main() {
     w = await ws(); assert.strictEqual(w.c.envId, "env2"); assert.strictEqual(w.c.followsApp, true);
     assert.strictEqual((await db.collection("mcp_oauth_tokens").doc("tok1").get()).data().environmentId, undefined);
     assert((await w.call("switch_workspace", { workspace: "Nowhere" })).error.includes("No workspace"));
+    // Bug Nov 25: the connector was on the other workspace (another chat moved it), so "Martin" wasn't found.
+    // A project named exactly is now found in the person's other workspace, and the call works there.
+    r = await w.call("list_tasks", { project: "Martin" });
+    assert(!r.error, "Martin is found from Dan's Apps: " + JSON.stringify(r));
+    r = await w.call("create_task", { project: "Martin", title: "Cross-workspace test" });
+    assert(!r.error, JSON.stringify(r));
+    const xt = [...db._store.entries()].find(([k, v]) => k.startsWith("tasks/") && v.title === "Cross-workspace test");
+    assert(xt, "task saved"); assert.strictEqual(xt[1].environmentId, "env1", "stamped with Martin's workspace, not the connector's");
+    assert.strictEqual((await db.collection("mcp_oauth_tokens").doc("tok1").get()).data().environmentId, undefined, "the stored choice is untouched");
+    await w.call("delete_task", { project: "Martin", task: "Cross-workspace test" });
+    // Partial names are not matched across workspaces; a name in two other workspaces is an error that lists both.
+    w = await ws(); // each real request gets a fresh context, as here
+    assert.strictEqual(w.c.envId, "env2");
+    assert((await w.call("list_tasks", { project: "Mart" })).error.includes("No project found"));
+    await db.collection("environments").doc("env3").set({ name: "Mary and Dan" });
+    await db.collection("projects").doc("pDupA").set({ environmentId: "env1", name: "Shed", buckets: ["Not Started"] });
+    await db.collection("projects").doc("pDupB").set({ environmentId: "env3", name: "Shed", buckets: ["Not Started"] });
+    await db.collection("users").doc("u1").set({ environmentIds: ["env1", "env2", "env3"] }, { merge: true });
+    w = await ws();
+    r = await w.call("list_tasks", { project: "Shed" });
+    assert(r.error && r.error.includes("more than one") && r.error.includes("Mary and Dan"), JSON.stringify(r));
+    await db.collection("users").doc("u1").set({ environmentIds: ["env1", "env2"] }, { merge: true });
     // A workspace the person was removed from is ignored, back to the app's.
     await db.collection("mcp_oauth_tokens").doc("tok1").set({ email: "dan@example.com", environmentId: "envGone" });
     w = await ws(); assert.strictEqual(w.c.envId, "env2");

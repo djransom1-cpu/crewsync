@@ -8,10 +8,13 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -31,7 +34,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
@@ -80,6 +85,15 @@ import kotlin.math.roundToInt
 
 private val TODAY_RED = Color(0xFFD32F2F)
 
+// The sizes someone can set by hand on the timeline, in dp: the name column's width (dragging its
+// edge) and the row height (the toolbar's Shorter / Taller buttons).
+const val TIMELINE_NAME_MIN = 80f
+const val TIMELINE_NAME_MAX = 600f
+const val TIMELINE_STANDARD_ROW = 40f
+const val TIMELINE_ROW_MIN = 28f
+const val TIMELINE_ROW_MAX = 96f
+const val TIMELINE_ROW_STEP = 8f
+
 /**
  * The timeline's sizes. [Standard] is what the Schedule tab uses; [presentation] is the
  * meeting-room version with taller rows, thicker bars, bigger lettering and stronger lines. The
@@ -106,9 +120,21 @@ class TimelineStyle(
 ) {
     val headerHeight: Dp get() = monthBand + weekBand + markerStrip
 
+    /** The same style with taller or shorter rows: the bars and baseline outlines grow and shrink with them. */
+    fun withRowHeight(height: Dp): TimelineStyle {
+        if (height == rowHeight) return this
+        val k = height / rowHeight
+        return TimelineStyle(
+            rowHeight = height, groupHeight = groupHeight, monthBand = monthBand, weekBand = weekBand, markerStrip = markerStrip,
+            barHeight = barHeight * k, ghostHeight = ghostHeight * k, nameWidth = nameWidth,
+            nameSize = nameSize, groupSize = groupSize, monthSize = monthSize, weekSize = weekSize,
+            trackAlpha = trackAlpha, todayWidth = todayWidth, strong = strong
+        )
+    }
+
     companion object {
         val Standard = TimelineStyle(
-            rowHeight = 40.dp, groupHeight = 30.dp, monthBand = 24.dp, weekBand = 22.dp, markerStrip = 8.dp,
+            rowHeight = TIMELINE_STANDARD_ROW.dp, groupHeight = 30.dp, monthBand = 24.dp, weekBand = 22.dp, markerStrip = 8.dp,
             barHeight = 18.dp, ghostHeight = 28.dp, nameWidth = null,
             nameSize = 14.sp, groupSize = 14.sp, monthSize = 14.sp, weekSize = 12.sp,
             trackAlpha = 0.30f, todayWidth = 2.dp, strong = false
@@ -137,6 +163,17 @@ class ScheduleTimelineState {
     /** Width of one day, in dp. See TIMELINE_WEEKS_DAY_WIDTH / TIMELINE_MONTHS_DAY_WIDTH for the two presets. */
     var dayWidth by mutableFloatStateOf(TIMELINE_WEEKS_DAY_WIDTH)
         private set
+    /** The name column's width in dp, set by dragging its edge. Null: the automatic width. */
+    var nameWidth by mutableStateOf<Float?>(null)
+        private set
+    /** The row height in dp, from the toolbar's Shorter / Taller buttons. Null: the style's own. */
+    var rowHeight by mutableStateOf<Float?>(null)
+        private set
+
+    fun resizeNames(widthDp: Float?) { nameWidth = widthDp?.coerceIn(TIMELINE_NAME_MIN, TIMELINE_NAME_MAX) }
+    fun resizeRows(heightDp: Float?) { rowHeight = heightDp?.coerceIn(TIMELINE_ROW_MIN, TIMELINE_ROW_MAX) }
+    /** Back to the automatic name width and the standard rows. */
+    fun resetSize() { nameWidth = null; rowHeight = null }
     val horizontal = ScrollState(0)
     val vertical = ScrollState(0)
 
@@ -204,6 +241,9 @@ fun ScheduleTimeline(
     // moved. Nothing is saved by the drag itself - the caller shows the shift preview. Null: bars can't be dragged.
     onPhaseDrag: ((phase: SchedulePhase, days: Int) -> Unit)? = null
 ) {
+    // Rows set taller or shorter by hand; everything below reads this one.
+    @Suppress("NAME_SHADOWING")
+    val style = state.rowHeight?.let { style.withRowHeight(it.dp) } ?: style
     val span = remember(phases, today, zone) { timelineSpan(phases, today, zone) }
     if (span == null) {
         ScheduleMessage(t("No dates yet"), t("The timeline needs at least one phase with dates."), modifier)
@@ -230,7 +270,10 @@ fun ScheduleTimeline(
     val headerLabels = remember(span, measurer, monthStyle, weekStyle, density, language) { TimelineHeaderLabels(span, measurer, monthStyle, weekStyle) }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val nameWidth = style.nameWidth ?: if (maxWidth >= 720.dp) 240.dp else 132.dp
+        val autoNameWidth = style.nameWidth ?: if (maxWidth >= 720.dp) 240.dp else 132.dp
+        // However wide it's dragged, leave most of the window for the bars.
+        val widestName = max(TIMELINE_NAME_MIN, maxWidth.value * 0.7f)
+        val nameWidth = state.nameWidth?.let { min(it, widestName).dp } ?: autoNameWidth
         val viewportWidth = (maxWidth - nameWidth).coerceAtLeast(1.dp)
         val viewportHeight = (maxHeight - style.headerHeight).coerceAtLeast(1.dp)
         // One Canvas can only be so many pixels wide; stay well inside that however far someone zooms.
@@ -334,6 +377,28 @@ fun ScheduleTimeline(
                 }
             }
         }
+
+        // ---- the name column's edge: drag it to make the names wider or narrower; double-tap for the automatic width ----
+        val currentNameWidth by rememberUpdatedState(nameWidth)
+        Box(
+            Modifier.offset(x = nameWidth - 8.dp).width(16.dp).fillMaxHeight()
+                .pointerHoverIcon(PointerIcon.Hand)
+                .pointerInput(state) { detectTapGestures(onDoubleTap = { state.resizeNames(null) }) }
+                .pointerInput(state, widestName) {
+                    detectHorizontalDragGestures { change, dx ->
+                        change.consume()
+                        // From the width on screen, which may be narrower than the one saved if the window has shrunk.
+                        val now = min(state.nameWidth ?: currentNameWidth.value, currentNameWidth.value)
+                        state.resizeNames(min(now + dx.toDp().value, widestName))
+                    }
+                }
+        ) {
+            // A small grip in the header so there's something to see and grab.
+            Box(
+                Modifier.align(Alignment.TopCenter).padding(top = (style.headerHeight - 20.dp) / 2)
+                    .size(4.dp, 20.dp).background(colors.grid, RoundedCornerShape(2.dp))
+            )
+        }
     }
 }
 
@@ -352,7 +417,7 @@ private fun phaseBar(phase: SchedulePhase, span: TimelineSpan, tasksById: Map<St
         // The ghost is only worth drawing where the phase has moved off its plan; on plan, it would sit exactly under the bar.
         baseline = baseline.takeIf { it != current },
         isMilestone = phase.isMilestone,
-        color = phaseStatusColor(phase.status),
+        color = phaseBarColor(phase),
         percent = phase.percentShown(phase.linkedTasks(tasksById)).coerceIn(0, 100)
     )
 }
@@ -399,6 +464,9 @@ private fun TimelineNameCell(row: ScheduleRow, colors: TimelineColors, style: Ti
         ) {
             if (row.phase.isMilestone) {
                 Box(Modifier.padding(end = 8.dp).size((style.nameSize.value * 0.65f).dp).rotate(45f).background(phaseStatusColor(row.phase.status)))
+            } else if (row.phase.color.isNotBlank()) {
+                // The bar is in the phase's own colour, so its status shows here instead.
+                Box(Modifier.padding(end = 8.dp).size((style.nameSize.value * 0.55f).dp).background(phaseStatusColor(row.phase.status), CircleShape))
             }
             Text(
                 row.phase.name.ifBlank { t("(unnamed)") },

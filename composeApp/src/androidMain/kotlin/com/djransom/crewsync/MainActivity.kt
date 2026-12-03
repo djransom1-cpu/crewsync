@@ -29,21 +29,9 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         
-        // FORCED HANDSHAKE: This fixes the "null" error on Samsung DeX
-        try {
-            val options = FirebaseOptions.Builder()
-                .setApplicationId("1:516480819680:android:221b188f2a1a12a2b14b85")
-                .setApiKey("AIzaSyD7VnuipzkUGy3aQ6Pg0jhIfw24IjjsayI")
-                .setProjectId("gen-lang-client-0438127279")
-                .setStorageBucket("gen-lang-client-0438127279.firebasestorage.app")
-                .build()
-            
-            if (FirebaseApp.getApps(this).isEmpty()) {
-                FirebaseApp.initializeApp(this, options)
-            }
-        } catch (e: Exception) {
-            android.util.Log.e("Crewsync", "Manual Init Failed: ${e.message}")
-        }
+        // FORCED HANDSHAKE: This fixes the "null" error on Samsung DeX (options now in FirebaseBoot,
+        // shared with the phone calendar sync, which runs with no screen open)
+        com.djransom.crewsync.util.FirebaseBoot.ensure(this)
 
         ContextHolder.context = applicationContext
         
@@ -67,6 +55,12 @@ class MainActivity : AppCompatActivity() {
         setContent {
             App()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Bring the phone's Crewsync calendars up to date whenever the app is opened (no-op if off).
+        com.djransom.crewsync.phonecalendar.PhoneCalendar.syncSoon(this)
     }
 
     private fun saveFcmToken(token: String) {

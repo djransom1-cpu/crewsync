@@ -56,6 +56,9 @@ import com.djransom.crewsync.util.*
 import dev.gitlive.firebase.Firebase
 import dev.gitlive.firebase.auth.auth
 import dev.gitlive.firebase.firestore.firestore
+import com.djransom.crewsync.util.addToPhotosFolder
+import com.djransom.crewsync.util.isPhotoFile
+import com.djransom.crewsync.util.scheduleToday
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -1449,13 +1452,18 @@ fun TaskDetailsDialog(
             try {
                 val path = "task_attachments/$projectId/${task.id}/${Clock.System.now().toEpochMilliseconds()}_${pickedFile.name}"
                 val downloadUrl = uploadFile(path, pickedFile.platformFile)
-                attachments = attachments + ProjectFile(
+                val attached = ProjectFile(
                     id = "att_" + Clock.System.now().toEpochMilliseconds(),
                     name = pickedFile.name,
                     url = downloadUrl,
                     uploadedBy = Firebase.auth.currentUser?.email ?: "Unknown",
                     uploadedAt = Clock.System.now().toEpochMilliseconds()
                 )
+                attachments = attachments + attached
+                // A picture also goes in the project's Files, under Photos > today.
+                if (isPhotoFile(pickedFile.name)) {
+                    try { addToPhotosFolder(Firebase.firestore, projectId, scheduleToday().toString(), attached) } catch (_: Exception) { }
+                }
             } catch (_: Exception) {
             } finally {
                 isUploadingPhoto = false

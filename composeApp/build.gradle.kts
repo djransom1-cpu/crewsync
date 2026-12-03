@@ -176,7 +176,7 @@ compose.desktop {
             includeAllModules = true
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "Crewsync" // Changed from com.djransom.crewsync
-            packageVersion = "1.0.14"
+            packageVersion = "1.0.17"
             description = "Construction Crew Management"
             copyright = "© 2026 Crewsync Team"
             vendor = "Crewsync"
@@ -204,6 +204,10 @@ android {
         targetSdk = 36
         versionCode = 14
         versionName = "1.9.1"
+    }
+    // Compose Preview (Android Studio's project sync) needs the Android resources in unit tests.
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
     externalNativeBuild {
         cmake {

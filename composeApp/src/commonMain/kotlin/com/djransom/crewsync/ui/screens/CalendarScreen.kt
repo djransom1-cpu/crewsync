@@ -213,6 +213,7 @@ fun CalendarScreen(
                             firestore.collection("projects").document(projectId).collection("appointments").document(appt.id).set(appt.toFirestoreMap())
                             if (choice != null) onSetAppointmentPhase?.invoke(appt.id, choice.phaseId)
                         }
+                        syncPhoneCalendarSoon()
                         showAddAppointmentDialog = false
                         appointmentToEdit = null
                         // A linked appointment moved to another day: offer to move its phase too (the answer defaults to no).
@@ -293,6 +294,7 @@ fun CalendarScreen(
                         val appt = showDeleteConfirm!!
                         scope.launch {
                             firestore.collection("projects").document(projectId).collection("appointments").document(appt.id).delete()
+                            syncPhoneCalendarSoon()
                             showDeleteConfirm = null
                         }
                     },

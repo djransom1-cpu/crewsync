@@ -27,6 +27,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -42,6 +43,9 @@ import com.djransom.crewsync.util.rememberFilePickerLauncher
 import com.djransom.crewsync.util.uploadFile
 import com.djransom.crewsync.util.openUrl
 import com.djransom.crewsync.util.shareFile
+import com.djransom.crewsync.util.shareFileCopy
+import com.djransom.crewsync.util.shareFileCopies
+import com.djransom.crewsync.util.attachmentFileName
 import com.djransom.crewsync.util.downloadFile
 import dev.gitlive.firebase.Firebase
 import dev.gitlive.firebase.auth.auth
@@ -57,6 +61,9 @@ import com.djransom.crewsync.util.toDailyLogSafe
 import com.djransom.crewsync.util.toSchedulePhaseSafe
 import com.djransom.crewsync.util.workCalendar
 import com.djransom.crewsync.util.toFirestoreMap
+import com.djransom.crewsync.util.isPhotoFile
+import com.djransom.crewsync.util.photoFolderId
+import com.djransom.crewsync.util.scheduleToday
 import com.djransom.crewsync.util.parseColor
 import coil3.compose.AsyncImage
 
@@ -219,10 +226,14 @@ fun ProjectDetailsScreen(
             try {
                 val path = "projects/$projectId/${pickedFile.name}"
                 val downloadUrl = uploadFile(path, pickedFile.platformFile)
+                // A picture added at the top level goes into Photos > today rather than sitting loose.
+                val folderForIt = currentFolderId ?: if (isPhotoFile(pickedFile.name)) {
+                    try { photoFolderId(firestore, projectId, scheduleToday().toString()) } catch (_: Exception) { null }
+                } else null
                 val projectFile = ProjectFile(
                     name = pickedFile.name,
                     url = downloadUrl,
-                    folderId = currentFolderId,
+                    folderId = folderForIt,
                     uploadedBy = auth.currentUser?.email ?: "Unknown",
                     uploadedAt = Clock.System.now().toEpochMilliseconds()
                 )
@@ -240,10 +251,14 @@ fun ProjectDetailsScreen(
             try {
                 val path = "projects/$projectId/${pickedFile.name}"
                 val downloadUrl = uploadFile(path, pickedFile.platformFile)
+                // A picture added at the top level goes into Photos > today rather than sitting loose.
+                val folderForIt = currentFolderId ?: if (isPhotoFile(pickedFile.name)) {
+                    try { photoFolderId(firestore, projectId, scheduleToday().toString()) } catch (_: Exception) { null }
+                } else null
                 val projectFile = ProjectFile(
                     name = pickedFile.name,
                     url = downloadUrl,
-                    folderId = currentFolderId,
+                    folderId = folderForIt,
                     uploadedBy = auth.currentUser?.email ?: "Unknown",
                     uploadedAt = Clock.System.now().toEpochMilliseconds()
                 )
@@ -829,6 +844,34 @@ fun FilesTab(
     var isGalleryView by remember { mutableStateOf(false) }
     var fullScreenImage by remember { mutableStateOf<ProjectFile?>(null) }
     var folderToRecolor by remember { mutableStateOf<ProjectFolder?>(null) }
+    val filesScope = rememberCoroutineScope()
+    var sharingFileId by remember { mutableStateOf<String?>(null) }
+    var shareFailed by remember { mutableStateOf(false) }
+    // Picking several files to send in one email. The picks stay while moving between folders,
+    // so a report from Daily Reports and photos from Photos can go out together.
+    var selecting by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(setOf<String>()) }
+    var sendingBatch by remember { mutableStateOf(false) }
+    val selectedFiles = files.filter { it.id in selectedIds }
+    fun toggle(file: ProjectFile) {
+        selectedIds = if (file.id in selectedIds) selectedIds - file.id else selectedIds + file.id
+        if (selectedIds.isNotEmpty()) selecting = true
+    }
+    fun attachName(file: ProjectFile): String {
+        val ext = file.name.substringAfterLast('.', "")
+        return if (ext.isEmpty()) file.name else attachmentFileName(file.name, ext)
+    }
+    fun sendSelected() {
+        val picked = selectedFiles
+        if (picked.isEmpty()) return
+        sendingBatch = true
+        filesScope.launch {
+            val subject = if (picked.size == 1) picked[0].name.substringBeforeLast('.') else t("{0} files", picked.size)
+            val sent = shareFileCopies(picked.map { it.url to attachName(it) }, subject, "")
+            sendingBatch = false
+            if (sent) { selectedIds = emptySet(); selecting = false } else shareFailed = true
+        }
+    }
 
     folderToRecolor?.let { folder ->
         FolderColorPickerDialog(
@@ -841,6 +884,29 @@ fun FilesTab(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        if (selecting) {
+            Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = { selecting = false; selectedIds = emptySet() }) {
+                        Icon(Icons.Default.Close, contentDescription = t("Cancel"))
+                    }
+                    Text(
+                        if (selectedIds.isEmpty()) t("Tap files to pick them") else t("{0} selected", selectedIds.size),
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (sendingBatch) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    else Button(onClick = { sendSelected() }, enabled = selectedIds.isNotEmpty()) {
+                        Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(t("Send"))
+                    }
+                }
+            }
+        }
         Row(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -864,6 +930,12 @@ fun FilesTab(
             }
             
             Row(verticalAlignment = Alignment.CenterVertically) {
+                // Pick several files to send in one email (long-press a file does the same).
+                if (!selecting && currentFiles.isNotEmpty()) {
+                    IconButton(onClick = { selecting = true }) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = t("Select files to send"))
+                    }
+                }
                 IconButton(onClick = { isGalleryView = !isGalleryView }) {
                     Icon(
                         if (isGalleryView) Icons.AutoMirrored.Filled.List else Icons.Default.Menu, 
@@ -919,14 +991,24 @@ fun FilesTab(
                 }
                 items(currentFiles, key = { it.id }) { file ->
                     val isImage = file.name.lowercase().let { it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".png") }
+                    val picked = file.id in selectedIds
                     Card(
-                        modifier = Modifier.aspectRatio(1f),
-                        onClick = { 
-                            if (isImage) fullScreenImage = file
-                            else openUrl(file.url)
-                        }
+                        modifier = Modifier.aspectRatio(1f).combinedClickable(
+                            onClick = {
+                                if (selecting) toggle(file)
+                                else if (isImage) fullScreenImage = file
+                                else openUrl(file.url)
+                            },
+                            onLongClick = { toggle(file) }
+                        ).then(if (picked) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp)) else Modifier)
                     ) {
                         Box(modifier = Modifier.fillMaxSize()) {
+                            if (selecting) {
+                                Checkbox(
+                                    checked = picked, onCheckedChange = { toggle(file) },
+                                    modifier = Modifier.align(Alignment.TopStart).zIndex(1f).background(Color.White.copy(alpha = 0.8f), CircleShape)
+                                )
+                            }
                             if (isImage) {
                                 AsyncImage(
                                     model = file.url,
@@ -978,11 +1060,17 @@ fun FilesTab(
                 } else {
                     items(currentFiles, key = { it.id }) { file ->
                         ListItem(
+                            modifier = Modifier.combinedClickable(
+                                onClick = { if (selecting) toggle(file) },
+                                onLongClick = { toggle(file) }
+                            ),
                             headlineContent = { Text(file.name) },
                             supportingContent = { Text(t("By {0}", file.uploadedBy)) },
                             leadingContent = { 
                                 val isImage = file.name.lowercase().let { it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".png") }
-                                if (isImage) {
+                                if (selecting) {
+                                    Checkbox(checked = file.id in selectedIds, onCheckedChange = { toggle(file) })
+                                } else if (isImage) {
                                     AsyncImage(
                                         model = file.url,
                                         contentDescription = null,
@@ -1008,8 +1096,22 @@ fun FilesTab(
                                     TextButton(onClick = { downloadFile(file.url, file.name) }) {
                                         Text(t("Download"))
                                     }
-                                    IconButton(onClick = { shareFile(file.url, file.name) }) {
-                                        Icon(Icons.Default.Send, contentDescription = t("Share \"{0}\"", file.name), modifier = Modifier.size(20.dp))
+                                    // Sends a copy of the file itself (attachment), not a link to it.
+                                    IconButton(
+                                        onClick = {
+                                            sharingFileId = file.id
+                                            filesScope.launch {
+                                                val ext = file.name.substringAfterLast('.', "")
+                                                val name = if (ext.isEmpty()) file.name else attachmentFileName(file.name, ext)
+                                                val sent = shareFileCopy(file.url, name, file.name.substringBeforeLast('.'), "")
+                                                sharingFileId = null
+                                                if (!sent) shareFailed = true
+                                            }
+                                        },
+                                        enabled = sharingFileId == null
+                                    ) {
+                                        if (sharingFileId == file.id) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        else Icon(Icons.Default.Send, contentDescription = t("Share \"{0}\"", file.name), modifier = Modifier.size(20.dp))
                                     }
                                     if (isLeader) {
                                         IconButton(onClick = { onDeleteClick(file) }) {
@@ -1028,6 +1130,14 @@ fun FilesTab(
                 }
             }
         }
+    }
+
+    if (shareFailed) {
+        AlertDialog(
+            onDismissRequest = { shareFailed = false },
+            text = { Text(t("Couldn't get the file to send - check the connection and try again.")) },
+            confirmButton = { TextButton(onClick = { shareFailed = false }) { Text(t("OK")) } }
+        )
     }
 
     if (fullScreenImage != null) {

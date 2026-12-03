@@ -55,13 +55,20 @@ suspend fun buildWeeklyReport(projectId: String, weekStart: String, force: Boole
 suspend fun weeklyReportPdf(projectId: String, weekStart: String): WeeklyReportResult =
     callWeeklyReport(projectId, weekStart, "pdf", false)
 
-private suspend fun callWeeklyReport(projectId: String, weekStart: String, action: String, force: Boolean): WeeklyReportResult {
+/**
+ * Marks the week's report Final or back to Draft ([status] is a WeeklyReportStatus). Goes through
+ * the server rather than a direct Firestore write, which wasn't arriving from the PC app.
+ */
+suspend fun setWeeklyReportStatus(projectId: String, weekStart: String, status: String): WeeklyReportResult =
+    callWeeklyReport(projectId, weekStart, "status", false, status)
+
+private suspend fun callWeeklyReport(projectId: String, weekStart: String, action: String, force: Boolean, status: String? = null): WeeklyReportResult {
     return try {
         val token = Firebase.auth.currentUser?.getIdToken(false) ?: return WeeklyReportResult.Failed(t("You're not signed in."))
         val response = weeklyReportHttp.post(WEEKLY_REPORT_URL) {
             header("Authorization", "Bearer $token")
             contentType(ContentType.Application.Json)
-            setBody(buildJsonObject { put("projectId", projectId); put("weekStart", weekStart); put("action", action); put("force", force) }.toString())
+            setBody(buildJsonObject { put("projectId", projectId); put("weekStart", weekStart); put("action", action); put("force", force); if (status != null) put("status", status) }.toString())
         }
         val json = runCatching { Json.parseToJsonElement(response.bodyAsText()).jsonObject }.getOrNull()
         if (response.status.value !in 200..299) {

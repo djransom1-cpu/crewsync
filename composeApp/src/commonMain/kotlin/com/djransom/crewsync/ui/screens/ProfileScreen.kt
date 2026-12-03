@@ -25,6 +25,7 @@ import kotlin.time.Clock
 import com.djransom.crewsync.util.rememberFilePickerLauncher
 import com.djransom.crewsync.util.uploadFile
 import com.djransom.crewsync.util.toFirestoreMap
+import com.djransom.crewsync.util.PhoneCalendarSettingCard
 import dev.gitlive.firebase.Firebase
 import dev.gitlive.firebase.auth.auth
 import dev.gitlive.firebase.firestore.firestore
@@ -52,6 +53,7 @@ fun ProfileScreen() {
     var projectOrder by remember { mutableStateOf<List<String>>(emptyList()) }
     var dashboardViewMode by remember { mutableStateOf("Cards") }
     var firstDayOfWeek by remember { mutableStateOf("Sunday") }
+    var phoneCalendarSync by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
     var isUploading by remember { mutableStateOf(false) }
     var showEnvironmentSwitcher by remember { mutableStateOf(false) }
@@ -129,6 +131,7 @@ fun ProfileScreen() {
                 projectOrder = user.projectOrder
                 dashboardViewMode = user.dashboardViewMode
                 firstDayOfWeek = user.firstDayOfWeek
+                phoneCalendarSync = user.phoneCalendarSync
             } catch (e: Exception) {}
         }
         isLoading = false
@@ -156,7 +159,8 @@ fun ProfileScreen() {
                         fcmToken = fcmToken,
                         projectOrder = projectOrder,
                         dashboardViewMode = dashboardViewMode,
-                        firstDayOfWeek = firstDayOfWeek
+                        firstDayOfWeek = firstDayOfWeek,
+                        phoneCalendarSync = phoneCalendarSync // kept, or saving the profile would switch off the phone calendar's pushes
                     )
                     firestore.collection("users").document(uid).set(updatedUser.toFirestoreMap())
                     snackbarHostState.showSnackbar(t("Profile updated successfully!"))
@@ -274,6 +278,9 @@ fun ProfileScreen() {
                         onJoined = { joinedId -> activeEnvironmentId = joinedId; if (joinedId !in environmentIds) environmentIds = environmentIds + joinedId; showEnvironmentSwitcher = false }
                     )
                 }
+
+                // Android only (shows nothing elsewhere): Crewsync as a calendar on the phone.
+                PhoneCalendarSettingCard(onChanged = { phoneCalendarSync = it })
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 

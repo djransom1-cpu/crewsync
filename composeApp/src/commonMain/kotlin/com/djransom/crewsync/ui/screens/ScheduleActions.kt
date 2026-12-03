@@ -20,7 +20,10 @@ import com.djransom.crewsync.util.PhaseLinkOp
 import com.djransom.crewsync.util.PhaseMove
 import com.djransom.crewsync.util.TaskMove
 import com.djransom.crewsync.util.linkOps
+import com.djransom.crewsync.util.normalizePhaseColor
 import com.djransom.crewsync.util.phaseFieldChanges
+import com.djransom.crewsync.util.phasesToRecolor
+import com.djransom.crewsync.util.tradeColor
 import com.djransom.crewsync.util.tidiedForSave
 import com.djransom.crewsync.util.toFirestoreMap
 import com.djransom.crewsync.util.toLocalMidnightMillis
@@ -85,6 +88,8 @@ class ScheduleActions internal constructor(
                 ref.set(
                     tidy.copy(
                         id = ref.id, projectId = projectId, environmentId = environmentId, order = bottom,
+                        // No colour picked: it takes its trade's, if that trade has one.
+                        color = tidy.color.ifBlank { tradeColor(phasesNow(), tidy.trade) },
                         taskIds = emptyList(), appointmentIds = emptyList(),
                         createdAt = time, updatedAt = time, updatedBy = who()
                     ).toFirestoreMap()
@@ -98,6 +103,19 @@ class ScheduleActions internal constructor(
             // null means "remove this field": a cleared date, an emptied predecessor list.
             val fields = changes.map { (name, value) -> name to (value ?: FieldValue.delete) }
             phases.document(before.id).update(*fields.toTypedArray(), *stamp())
+        }
+    }
+
+    /** Gives every phase of [trade] the bar colour [color] ("" puts them all back to colouring by status). */
+    fun colorTrade(trade: String, color: String) {
+        if (trade.isBlank()) return
+        val stored = normalizePhaseColor(color)
+        enqueue {
+            phasesToRecolor(phasesNow(), trade, stored).chunked(400).forEach { chunk ->
+                val batch = firestore.batch()
+                chunk.forEach { batch.update(phases.document(it.id), "color" to (stored.ifBlank { null } ?: FieldValue.delete), *stamp()) }
+                batch.commit()
+            }
         }
     }
 
@@ -161,6 +179,7 @@ class ScheduleActions internal constructor(
                 if (fields.isNotEmpty()) batch.update(firestore.collection("tasks").document(move.task.id), *fields.toTypedArray())
             }
             batch.commit()
+            if (appointments.isNotEmpty()) com.djransom.crewsync.util.syncPhoneCalendarSoon()
         }
     }
 
@@ -199,6 +218,7 @@ class ScheduleActions internal constructor(
                         SchedulePhase(
                             id = ref.id, projectId = projectId, environmentId = environmentId,
                             name = row.name.trim(), group = row.group.trim(), trade = row.trade.trim(), order = order,
+                            color = tradeColor(phasesNow(), row.trade),
                             start = start, end = end, durationDays = row.durationDays, isMilestone = row.isMilestone,
                             baselineStart = if (asBaseline) start else null, baselineEnd = if (asBaseline) end else null,
                             createdAt = time, updatedAt = time, updatedBy = who()
@@ -248,6 +268,7 @@ class ScheduleActions internal constructor(
     fun createLinkedAppointment(appointment: Appointment, phaseId: String?) {
         enqueue {
             val ref = firestore.collection("projects").document(projectId).collection("appointments").add(appointment.toFirestoreMap())
+            com.djransom.crewsync.util.syncPhoneCalendarSoon()
             if (!phaseId.isNullOrEmpty()) commitLinks(listOf(PhaseLinkOp(phaseId, PhaseLinkKind.Appointment, ref.id, add = true)))
         }
     }

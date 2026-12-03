@@ -41,6 +41,7 @@ import org.koin.core.context.startKoin
 import com.djransom.crewsync.i18n.I18n
 import com.djransom.crewsync.i18n.t
 import com.djransom.crewsync.util.rememberSettings
+import com.djransom.crewsync.ui.theme.CrewsyncTheme
 
 sealed class Screen(val route: String, val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
     object Dashboard : Screen("dashboard", "Home", Icons.Default.Home)
@@ -65,7 +66,7 @@ fun App() {
         }
     }
 
-    MaterialTheme {
+    CrewsyncTheme {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
@@ -265,6 +266,8 @@ fun AppMainContent() {
                 if (showNav && isWideScreen) {
                     NavigationRail(
                         modifier = Modifier.fillMaxHeight(),
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
                         header = {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -273,13 +276,13 @@ fun AppMainContent() {
                                 Text(
                                     "CREWSYNC",
                                     style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = MaterialTheme.colorScheme.onPrimary,
                                     fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
                                 )
                                 Text(
                                     t("WEB DASHBOARD"),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f)
                                 )
                             }
                         }
@@ -289,6 +292,13 @@ fun AppMainContent() {
                             NavigationRailItem(
                                 icon = { Icon(screen.icon, contentDescription = screen.label) },
                                 label = { Text(t(screen.label)) },
+                                colors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.onPrimary,
+                                    selectedTextColor = MaterialTheme.colorScheme.onPrimary,
+                                    indicatorColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.16f),
+                                    unselectedIconColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f),
+                                    unselectedTextColor = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                                ),
                                 selected = currentDestination?.hierarchy?.any { it.route == screen.route } == true,
                                 onClick = {
                                     navController.navigate(screen.route) {
@@ -372,11 +382,18 @@ fun AppMainContent() {
                     }
                 }
                 if (showNav && !isWideScreen) {
-                    NavigationBar {
+                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                         items.forEach { screen ->
                             NavigationBarItem(
                                 icon = { Icon(screen.icon, contentDescription = null) },
                                 label = { Text(t(screen.label)) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
                                 selected = currentDestination?.hierarchy?.any { it.route == screen.route } == true,
                                 onClick = {
                                     navController.navigate(screen.route) {

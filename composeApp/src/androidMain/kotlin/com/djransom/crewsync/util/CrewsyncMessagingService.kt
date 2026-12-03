@@ -36,6 +36,12 @@ class CrewsyncMessagingService : FirebaseMessagingService() {
         val title = message.notification?.title ?: message.data["title"] ?: "Crewsync"
         val body = message.notification?.body ?: message.data["body"] ?: ""
 
+        // An appointment changed in one of your projects: refresh the phone calendar quietly, no notification.
+        if (message.data["type"] == "calendarSync") {
+            com.djransom.crewsync.phonecalendar.PhoneCalendar.requestSync(applicationContext)
+            return
+        }
+
         if (message.data["type"] == "chat") {
             val projectId = message.data["projectId"] ?: ""
             showChatNotification(applicationContext, projectId, title, body)

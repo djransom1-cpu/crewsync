@@ -272,7 +272,7 @@ function normalizeWeekly(projectId, weekStart, data) {
     photos: (Array.isArray(d.photos) ? d.photos : []).filter((p) => p && p.url).map((p) => ({ date: p.date || "", name: p.name || "", url: p.url })),
     notes: lines("notes"),
     status: d.status === "Final" ? "Final" : "Draft", edited: d.edited === true,
-    pdfUrl: d.pdfUrl || "", pdfBuiltAt: Number(d.pdfBuiltAt) || 0, builtAt: Number(d.builtAt) || 0,
+    pdfUrl: d.pdfUrl || "", pdfBuiltAt: Number(d.pdfBuiltAt) || 0, pdfStatus: d.pdfStatus === "Final" || d.pdfStatus === "Draft" ? d.pdfStatus : "", builtAt: Number(d.builtAt) || 0,
     createdAt: Number(d.createdAt) || 0, updatedAt: Number(d.updatedAt) || 0, updatedBy: d.updatedBy || "",
   };
 }
@@ -409,7 +409,7 @@ function weeklyPlainText(report, projectName) {
 }
 
 async function renderWeeklyPdf({ project, report, builtBy, names = {} }) {
-  const images = await Promise.all(report.photos.slice(0, MAX_PHOTOS).map(async (p) => ({ ...p, bytes: await fetchBytes(p.url) })));
+  const images = await dailyReport.fetchPhotos(report.photos.slice(0, MAX_PHOTOS));
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: "LETTER", bufferPages: true, margins: { top: 54, bottom: 54, left: 54, right: 54 }, info: { Title: `Weekly Report - ${project.name} - ${report.weekStart}`, Author: "Crewsync" } });
     const chunks = [];
@@ -483,12 +483,14 @@ async function renderWeeklyPdf({ project, report, builtBy, names = {} }) {
       doc.addPage();
       doc.font("Helvetica-Bold").fontSize(12).fillColor(band).text("PHOTOS", L, doc.y, { width: W });
       const y0 = doc.y + 2; doc.moveTo(L, y0).lineTo(L + W, y0).strokeColor(rule).stroke(); doc.fillColor(ink).moveDown(0.6);
+      doc.font("Helvetica-Oblique").fontSize(9).fillColor(muted).text("Click a photo to open it full size.", L, doc.y, { width: W }); doc.fillColor(ink).moveDown(0.4);
       const cellW = (W - 12) / 2, cellH = 230;
       let col = 0, rowY = doc.y;
       for (const p of good) {
         if (col === 0 && rowY + cellH + 20 > doc.page.height - doc.page.margins.bottom) { doc.addPage(); rowY = doc.y; }
         const x = L + col * (cellW + 12);
         try { doc.image(p.bytes, x, rowY, { fit: [cellW, cellH - 18], align: "center", valign: "center" }); } catch (_) { /* unsupported image */ }
+        if (p.url) doc.link(x, rowY, cellW, cellH - 18, p.url); // the thumbnail opens the full-size photo
         doc.font("Helvetica").fontSize(8).fillColor(muted).text(p.date ? shortDay(p.date) : p.name, x, rowY + cellH - 14, { width: cellW, align: "center", lineBreak: false });
         doc.fillColor(ink);
         col = (col + 1) % 2;
@@ -511,14 +513,6 @@ async function renderWeeklyPdf({ project, report, builtBy, names = {} }) {
   });
 }
 
-async function fetchBytes(url, maxBytes = 8 * 1024 * 1024) {
-  try {
-    const r = await fetch(url);
-    if (!r.ok) return null;
-    const buf = Buffer.from(await r.arrayBuffer());
-    return buf.length <= maxBytes ? buf : null;
-  } catch (_) { return null; }
-}
 
 /** Builds the week's PDF, stores it, files it under Files -> "Weekly Reports", and records the link on the report. */
 async function buildAndFileWeeklyPdf(db, { project, report, builtBy }) {
@@ -529,11 +523,13 @@ async function buildAndFileWeeklyPdf(db, { project, report, builtBy }) {
     projectId: project.id, bytes, fileName, builtBy,
     storagePath: `projects/${project.id}/weekly_reports/${report.weekStart}.pdf`, folderName: WEEKLY_REPORTS_FOLDER,
   });
-  await weeklyRef(db, project.id, report.weekStart).set({ pdfUrl: url, pdfBuiltAt: Date.now() }, { merge: true });
+  await weeklyRef(db, project.id, report.weekStart).set({ pdfUrl: url, pdfBuiltAt: Date.now(), pdfStatus: report.status }, { merge: true });
   return { url, fileName };
 }
 
-const pdfIsCurrent = (report) => !!report.pdfUrl && report.pdfBuiltAt >= report.updatedAt;
+// Also stale when the report has been marked Final (or back to Draft) since the PDF was made, so the
+// PDF never says DRAFT on a Final report. Doesn't rely on the device clock that stamped updatedAt.
+const pdfIsCurrent = (report) => !!report.pdfUrl && report.pdfBuiltAt >= report.updatedAt && report.pdfStatus === report.status;
 
 // ---------------------------------------------------------------------------------------------
 // Saturday 7 AM: a Draft for each active project
@@ -585,7 +581,7 @@ const weeklyReport = onRequest({ timeoutSeconds: 120, memory: "512MiB" }, async 
   if (typeof body === "string") { try { body = JSON.parse(body); } catch (_) { body = {}; } }
   const projectId = typeof body?.projectId === "string" ? body.projectId.trim() : "";
   const date = typeof body?.weekStart === "string" ? body.weekStart.trim() : "";
-  const action = body?.action === "pdf" ? "pdf" : "build";
+  const action = ["pdf", "status"].includes(body?.action) ? body.action : "build";
   if (!projectId || projectId.includes("/") || !dailyReport.isLogDate(date)) { res.status(400).json({ error: "Missing project or week." }); return; }
   const weekStart = weekStartOf(date);
   const db = getFirestore();
@@ -600,6 +596,17 @@ const weeklyReport = onRequest({ timeoutSeconds: 120, memory: "512MiB" }, async 
     const allowed = members.includes(email) || project.teamLeaderId === decoded.uid || myEnvs.includes(project.environmentId) || /^(super)?admin$/i.test(me.role || "");
     if (!allowed) { res.status(403).json({ error: "You're not on this project." }); return; }
 
+    // Mark Final / Back to Draft. Done here rather than written by the app straight to Firestore:
+    // the PC app's Firestore writes weren't arriving, and this way the time is the server's too.
+    if (action === "status") {
+      const status = body?.status;
+      if (status !== "Draft" && status !== "Final") { res.status(400).json({ error: "Status is Draft or Final." }); return; }
+      if (!(await getWeekly(db, projectId, weekStart))) { res.status(404).json({ error: "There's no weekly report for this week yet." }); return; }
+      await setWeeklyStatus(db, { projectId, weekStart, status, by: email });
+      logger.info(`weeklyReport status ${projectId} ${weekStart} ${status} by ${email}`);
+      res.status(200).json({ ok: true, status });
+      return;
+    }
     if (action === "build") {
       const r = await buildAndSaveWeekly(db, { project, weekStart, by: email, force: body?.force === true });
       res.status(200).json({ ok: true, built: r.built, reason: r.reason || null });

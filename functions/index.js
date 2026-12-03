@@ -1,5 +1,5 @@
 const crypto = require("crypto");
-const { onDocumentCreated } = require("firebase-functions/v2/firestore");
+const { onDocumentCreated, onDocumentWritten } = require("firebase-functions/v2/firestore");
 const { onRequest } = require("firebase-functions/v2/https");
 const { initializeApp } = require("firebase-admin/app");
 const { getFirestore } = require("firebase-admin/firestore");
@@ -233,6 +233,41 @@ exports.onNewChatMessage = onDocumentCreated(
   }
 );
 
+/**
+ * Phone calendar (Android "Show on my phone's calendar"): when an appointment is added, changed or
+ * deleted - from the app, the schedule, or the Claude connector - quietly tell the phones of that
+ * project's members who turned it on, so their Crewsync calendars refresh right away. Only users
+ * with phoneCalendarSync: true get it: an older app build would show this as a blank notification.
+ * collapseKey folds a burst (a schedule shift moving 20 visits) into one refresh.
+ */
+exports.onAppointmentWritten = onDocumentWritten(
+  "projects/{projectId}/appointments/{appointmentId}",
+  async (event) => {
+    const { projectId } = event.params;
+    const db = getFirestore();
+    const project = (await db.collection("projects").doc(projectId).get()).data();
+    if (!project) return;
+
+    const emails = [...new Set((project.members || []).map((e) => (e || "").toLowerCase()).filter(Boolean))];
+    const tokens = [];
+    for (let i = 0; i < emails.length; i += 30) {
+      const snap = await db.collection("users").where("email", "in", emails.slice(i, i + 30)).get();
+      snap.forEach((doc) => {
+        const user = doc.data();
+        if (user.phoneCalendarSync === true && user.fcmToken) tokens.push(user.fcmToken);
+      });
+    }
+    if (tokens.length === 0) return;
+
+    const response = await getMessaging().sendEachForMulticast({
+      tokens,
+      data: { type: "calendarSync", projectId },
+      android: { priority: "high", collapseKey: "calendarSync" },
+    });
+    logger.info(`calendarSync push ${response.successCount}/${tokens.length}`, { projectId });
+  }
+);
+
 exports.onNewBroadcast = onDocumentCreated("broadcasts/{broadcastId}", async (event) => {
   const broadcast = event.data?.data();
   if (!broadcast) return;
@@ -337,6 +372,8 @@ exports.deleteProject = onRequest({ timeoutSeconds: 540, memory: "512MiB" }, asy
 });
 
 exports.crewsyncMcp = require("./mcp").crewsyncMcp;
+// Phone photos Claude asked for: added to the daily log when the phone finishes uploading (gallery.js)
+exports.fileUploadedPhotos = require("./gallery").fileUploadedPhotos;
 
 // Daily log PDF for the app's Daily Log tab - see functions/dailyReport.js
 exports.dailyReportPdf = require("./dailyReport").dailyReportPdf;

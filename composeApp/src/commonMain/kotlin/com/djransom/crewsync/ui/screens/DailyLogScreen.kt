@@ -30,6 +30,7 @@ import com.djransom.crewsync.i18n.t
 import com.djransom.crewsync.util.*
 import dev.gitlive.firebase.Firebase
 import dev.gitlive.firebase.firestore.firestore
+import com.djransom.crewsync.util.addToPhotosFolder
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.datetime.Instant
@@ -184,6 +185,8 @@ private fun DailyLogDayView(
                     uploadedAt = Clock.System.now().toEpochMilliseconds()
                 )
                 save(assembled().copy(photos = baseLog.photos + file))
+                // Also in the project's Files, under Photos > this log's date. The log keeps its own copy of the link.
+                try { addToPhotosFolder(firestore, projectId, selectedDate, file) } catch (_: Exception) { }
             } catch (e: Exception) {
                 snackbar.showSnackbar(t("Upload failed: {0}", e.message ?: ""))
             } finally { busy = null }
@@ -236,15 +239,20 @@ private fun DailyLogDayView(
                 OutlinedButton(onClick = { scope.launch { busy = "pdf"; ensurePdf()?.let { openUrl(it) }; busy = null } }, enabled = busy == null) {
                     Icon(Icons.Default.Print, contentDescription = t("Print / PDF"))
                 }
+                // Sends the PDF itself as an attachment (phone: share sheet - Gmail, Outlook, Messages...;
+                // PC: a new Outlook email with it attached), not a link to it.
                 OutlinedButton(onClick = {
                     scope.launch {
                         busy = "pdf"
                         val url = ensurePdf()
+                        if (url != null) {
+                            val subject = dailyReportSubject(assembled(), project.name)
+                            val sent = shareFileCopy(url, attachmentFileName(subject, "pdf"), subject, t("Attached: {0}", subject))
+                            if (!sent) snackbar.showSnackbar(t("Couldn't get the PDF to send - check the connection and try again."))
+                        }
                         busy = null
-                        val log = assembled().copy(pdfUrl = url ?: baseLog.pdfUrl)
-                        sendEmail("", dailyReportSubject(log, project.name), dailyLogPlainText(log, project.name, userMap))
                     }
-                }, enabled = busy == null) { Icon(Icons.Default.Email, contentDescription = t("Email")) }
+                }, enabled = busy == null) { Icon(Icons.Default.Share, contentDescription = t("Send PDF")) }
             }
 
             // ---- the report --------------------------------------------------------------------------

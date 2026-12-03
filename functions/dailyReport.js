@@ -17,6 +17,9 @@
  */
 
 const PDFDocument = require("pdfkit");
+const sharp = require("sharp");
+sharp.cache(false); // one photo at a time; don't hold decoded images between requests
+sharp.concurrency(1);
 const { onRequest } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { logger } = require("firebase-functions");
@@ -267,19 +270,37 @@ async function upsertLog(db, { projectId, project, date, by, source = "claude", 
 // PDF
 // ---------------------------------------------------------------------------------------------
 
-async function fetchBytes(url, maxBytes = 8 * 1024 * 1024) {
+/**
+ * Downloads a log photo and shrinks it to a thumbnail for the report: phone photos are 4-6 MB
+ * each, which made the PDFs 20-30 MB (too big to email) and ran the functions out of memory.
+ * Each one is turned upright (EXIF), scaled to fit 800 px and re-saved as a JPEG (about 60-120
+ * KB); the PDF links each thumbnail to the full-size photo. If shrinking fails the original is
+ * used; if the download fails or takes over 20 s the photo is skipped.
+ */
+async function fetchBytes(url, maxBytes = 15 * 1024 * 1024) {
+  let buf;
   try {
-    const r = await fetch(url);
+    const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
     if (!r.ok) return null;
-    const buf = Buffer.from(await r.arrayBuffer());
-    return buf.length <= maxBytes ? buf : null;
+    buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length > maxBytes) return null;
   } catch (_) { return null; }
+  try {
+    return await sharp(buf).rotate().resize({ width: 800, height: 800, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 70 }).toBuffer();
+  } catch (_) { return buf; }
+}
+
+/** Fetches photos one at a time (not all at once) so only one full-size photo is in memory. */
+async function fetchPhotos(photos) {
+  const out = [];
+  for (const p of photos) out.push({ ...p, bytes: await fetchBytes(p.url) });
+  return out;
 }
 
 /** Renders the day as a PDF and resolves with its bytes. `names` maps email -> display name. */
 async function renderPdf({ project, log, names = {}, builtBy }) {
   const photos = log.photos.filter((p) => p && p.url && IMAGE_EXT.test(p.name || p.url));
-  const images = await Promise.all(photos.slice(0, 12).map(async (p) => ({ ...p, bytes: await fetchBytes(p.url) })));
+  const images = await fetchPhotos(photos.slice(0, 12));
 
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: "LETTER", bufferPages: true, margins: { top: 54, bottom: 54, left: 54, right: 54 }, info: { Title: `Daily Report - ${project.name} - ${log.date}`, Author: "Crewsync" } });
@@ -342,12 +363,14 @@ async function renderPdf({ project, log, names = {}, builtBy }) {
       doc.addPage();
       doc.font("Helvetica-Bold").fontSize(12).fillColor(band).text("PHOTOS", L, doc.y, { width: W });
       const y0 = doc.y + 2; doc.moveTo(L, y0).lineTo(L + W, y0).strokeColor(rule).stroke(); doc.fillColor(ink).moveDown(0.6);
+      doc.font("Helvetica-Oblique").fontSize(9).fillColor(muted).text("Click a photo to open it full size.", L, doc.y, { width: W }); doc.fillColor(ink).moveDown(0.4);
       const cellW = (W - 12) / 2, cellH = 230;
       let col = 0, rowY = doc.y;
       for (const p of good) {
         if (col === 0 && rowY + cellH + 20 > doc.page.height - doc.page.margins.bottom) { doc.addPage(); rowY = doc.y; }
         const x = L + col * (cellW + 12);
         try { doc.image(p.bytes, x, rowY, { fit: [cellW, cellH - 18], align: "center", valign: "center" }); } catch (_) { /* unsupported image */ }
+        if (p.url) doc.link(x, rowY, cellW, cellH - 18, p.url); // the thumbnail opens the full-size photo
         doc.font("Helvetica").fontSize(8).fillColor(muted).text(p.name || "", x, rowY + cellH - 14, { width: cellW, align: "center", lineBreak: false });
         doc.fillColor(ink);
         col = (col + 1) % 2;
@@ -472,4 +495,4 @@ const dailyReportPdf = onRequest({ timeoutSeconds: 120, memory: "512MiB" }, asyn
 });
 
 // Overridable so the offline test suite can swap in a fake bucket.
-module.exports = { storageBucket: () => getStorage().bucket(), dailyReportPdf, recordSiteWeather, recordWeatherForProject, weatherLine, readingSummary, SLOT_LABEL, SECTIONS, isLogDate, todayIn, getLog, listLogs, upsertLog, buildAndFilePdf, namesForEmails, normalizeLog, renderPdf, fetchWeather, fileProjectPdf, safeName };
+module.exports = { fetchPhotos, storageBucket: () => getStorage().bucket(), dailyReportPdf, recordSiteWeather, recordWeatherForProject, weatherLine, readingSummary, SLOT_LABEL, SECTIONS, isLogDate, todayIn, getLog, listLogs, upsertLog, buildAndFilePdf, namesForEmails, normalizeLog, renderPdf, fetchWeather, fileProjectPdf, safeName };

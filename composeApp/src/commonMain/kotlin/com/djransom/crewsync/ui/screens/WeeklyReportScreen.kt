@@ -97,11 +97,13 @@ fun WeeklyReportView(projectId: String, project: Project, currentUserEmail: Stri
     LaunchedEffect(pendingWrite) {
         val fields = pendingWrite ?: return@LaunchedEffect
         withFrameNanos { }
+        busy = "save" // PDF / Send wait until this is saved, so a PDF made right after Mark Final says Final
         try {
             ref.update(*fields, "updatedAt" to Clock.System.now().toEpochMilliseconds().toDouble(), "updatedBy" to currentUserEmail)
         } catch (e: Exception) {
             snackbar.showSnackbar(t("Couldn't save: {0}", e.message ?: ""))
         }
+        busy = null
         pendingWrite = null
     }
     /** A person's change to one section: written alone, and the report marked edited so the Saturday run leaves it be. */
@@ -120,6 +122,13 @@ fun WeeklyReportView(projectId: String, project: Project, currentUserEmail: Stri
             else -> {}
         }
         busy = null
+    }
+    /** Mark Final / Back to Draft, through the server (see setWeeklyReportStatus). */
+    suspend fun setStatus(status: String) {
+        busy = "save"
+        val r = setWeeklyReportStatus(projectId, mondayIso, status)
+        busy = null
+        if (r is WeeklyReportResult.Failed) snackbar.showSnackbar(t("Couldn't save: {0}", r.message))
     }
     suspend fun pdf(): String? {
         busy = "pdf"
@@ -173,9 +182,9 @@ fun WeeklyReportView(projectId: String, project: Project, currentUserEmail: Stri
                             if (report.edited || report.status == WeeklyReportStatus.FINAL) confirmRebuild = true else scope.launch { build(force = false) }
                         }, enabled = busy == null) { Icon(Icons.Default.Refresh, contentDescription = t("Rebuild from the daily logs")) }
                         if (report.status == WeeklyReportStatus.FINAL) {
-                            OutlinedButton(onClick = { pendingWrite = arrayOf("status" to WeeklyReportStatus.DRAFT) }, enabled = busy == null) { Text(t("Back to Draft")) }
+                            OutlinedButton(onClick = { scope.launch { setStatus(WeeklyReportStatus.DRAFT) } }, enabled = busy == null) { Text(t("Back to Draft")) }
                         } else {
-                            Button(onClick = { pendingWrite = arrayOf("status" to WeeklyReportStatus.FINAL) }, enabled = busy == null) {
+                            Button(onClick = { scope.launch { setStatus(WeeklyReportStatus.FINAL) } }, enabled = busy == null) {
                                 Icon(Icons.Default.Check, null); Spacer(Modifier.width(4.dp)); Text(t("Mark Final"))
                             }
                         }
@@ -184,12 +193,17 @@ fun WeeklyReportView(projectId: String, project: Project, currentUserEmail: Stri
                         OutlinedButton(onClick = { scope.launch { pdf()?.let { openUrl(it) } } }, enabled = busy == null) {
                             Icon(Icons.Default.Print, contentDescription = t("Print / PDF"))
                         }
+                        // Sends the PDF itself as an attachment, not a link (see shareFileCopy).
                         OutlinedButton(onClick = {
                             scope.launch {
-                                val url = pdf()
-                                sendEmail("", weeklyReportSubject(project.name, monday), weeklyReportPlainText(report.copy(pdfUrl = url ?: report.pdfUrl), project.name))
+                                val url = pdf() ?: return@launch
+                                busy = "pdf"
+                                val subject = weeklyReportSubject(project.name, monday)
+                                val sent = shareFileCopy(url, attachmentFileName(subject, "pdf"), subject, t("Attached: {0}", subject))
+                                busy = null
+                                if (!sent) snackbar.showSnackbar(t("Couldn't get the PDF to send - check the connection and try again."))
                             }
-                        }, enabled = busy == null) { Icon(Icons.Default.Email, contentDescription = t("Email")) }
+                        }, enabled = busy == null) { Icon(Icons.Default.Share, contentDescription = t("Send PDF")) }
                     }
                     WeeklyReportBody(report, onEdit = { editing = it }, modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp))
 

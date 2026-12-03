@@ -181,6 +181,7 @@ fun SchedulePhase.tidiedForSave(): SchedulePhase = copy(
     name = name.trim(),
     group = group.trim(),
     trade = trade.trim(),
+    color = normalizePhaseColor(color),
     contactName = contactName.trim(),
     notes = notes.trim(),
     status = PhaseStatus.normalize(status),

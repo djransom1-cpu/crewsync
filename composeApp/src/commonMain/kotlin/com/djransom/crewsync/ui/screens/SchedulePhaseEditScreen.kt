@@ -1,6 +1,9 @@
 package com.djransom.crewsync.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -9,12 +12,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -30,7 +35,10 @@ import com.djransom.crewsync.data.model.PredecessorType
 import com.djransom.crewsync.data.model.SchedulePhase
 import com.djransom.crewsync.data.model.Task
 import com.djransom.crewsync.i18n.t
+import com.djransom.crewsync.util.PHASE_COLORS
 import com.djransom.crewsync.util.PhaseDatesEdit
+import com.djransom.crewsync.util.normalizePhaseColor
+import com.djransom.crewsync.util.parsePhaseColor
 import com.djransom.crewsync.util.WorkCalendar
 import com.djransom.crewsync.util.blockedPredecessorIds
 import com.djransom.crewsync.util.datesForEdit
@@ -77,6 +85,8 @@ fun PhaseEditDialog(
     // The phase as it was when editing began: only what differs from this is saved.
     val original = remember(phase?.id) { phase }
     var draft by remember(phase?.id) { mutableStateOf(phase ?: SchedulePhase()) }
+    // "Use this color for every <trade> phase", ticked in the form; carried out on Save.
+    var applyToTrade by remember(phase?.id) { mutableStateOf(false) }
     // Links are read live, so a task linked a moment ago shows up without closing the dialog.
     val live = allPhases.firstOrNull { it.id == original?.id }
     var showAddTask by remember { mutableStateOf(false) }
@@ -100,12 +110,14 @@ fun PhaseEditDialog(
                 onAddVisit = { showAddVisit = true },
                 onDelete = if (original != null) ({ confirmDelete = true }) else null,
                 onSetBaseline = { confirmBaseline = true },
-                modifier = Modifier.verticalScroll(rememberScrollState())
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                applyToTrade = applyToTrade, onApplyToTrade = { applyToTrade = it }
             )
         },
         confirmButton = {
             Button(onClick = {
                 if (onSave != null) onSave(original, draft) else actions.savePhase(original, draft)
+                if (applyToTrade && draft.trade.isNotBlank()) actions.colorTrade(draft.trade, draft.color)
                 onDismiss()
             }, enabled = canSave) { Text(t("Save")) }
         },
@@ -180,7 +192,9 @@ fun PhaseEditForm(
     onAddVisit: () -> Unit,
     onDelete: (() -> Unit)?,
     modifier: Modifier = Modifier,
-    onSetBaseline: (() -> Unit)? = null
+    onSetBaseline: (() -> Unit)? = null,
+    applyToTrade: Boolean = false,
+    onApplyToTrade: ((Boolean) -> Unit)? = null
 ) {
     val dates = draft.datesForEdit(zone, calendar)
     fun setDates(next: PhaseDatesEdit) = onDraft(draft.withDates(next, zone))
@@ -260,6 +274,10 @@ fun PhaseEditForm(
             label = { Text(t("Trade")) }, singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = words
         )
         PhaseContactEditor(draft, contacts, onChange = onDraft)
+        PhaseColorPicker(
+            color = draft.color, trade = draft.trade, onColor = { onDraft(draft.copy(color = it)) },
+            applyToTrade = applyToTrade, onApplyToTrade = onApplyToTrade
+        )
 
         OutlinedTextField(
             value = draft.notes, onValueChange = { onDraft(draft.copy(notes = it)) },
@@ -308,6 +326,39 @@ fun PhaseEditForm(
         if (onDelete != null) {
             HorizontalDivider()
             TextButton(onClick = onDelete, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(t("Delete phase")) }
+        }
+    }
+}
+
+/**
+ * The bar's colour: By status (the default), or one of [PHASE_COLORS]. With a trade typed in, a
+ * tick box gives the same colour to every phase of that trade when the phase is saved.
+ */
+@Composable
+private fun PhaseColorPicker(color: String, trade: String, onColor: (String) -> Unit, applyToTrade: Boolean, onApplyToTrade: ((Boolean) -> Unit)?) {
+    val chosen = normalizePhaseColor(color)
+    FormLabel(t("Bar color"))
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
+    ) {
+        FilterChip(selected = chosen.isEmpty(), onClick = { onColor("") }, label = { Text(t("By status")) })
+        PHASE_COLORS.forEach { hex ->
+            val selected = chosen == hex
+            Box(
+                Modifier.size(32.dp).clip(CircleShape).background(Color(parsePhaseColor(hex) ?: 0xFF757575L))
+                    .border(if (selected) 3.dp else 1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                    .clickable { onColor(hex) },
+                contentAlignment = Alignment.Center
+            ) {
+                if (selected) Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+    if (onApplyToTrade != null && trade.isNotBlank()) {
+        Row(Modifier.fillMaxWidth().clickable { onApplyToTrade(!applyToTrade) }, verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = applyToTrade, onCheckedChange = onApplyToTrade)
+            Text(t("Use this color for every {0} phase", trade.trim()), style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

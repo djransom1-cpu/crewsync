@@ -15,6 +15,8 @@ import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.material.icons.filled.UnfoldLess
+import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -54,6 +56,8 @@ import com.djransom.crewsync.util.scheduleToday
 import com.djransom.crewsync.util.startDate
 import com.djransom.crewsync.util.toSchedulePhaseSafe
 import com.djransom.crewsync.util.workCalendar
+import com.djransom.crewsync.util.rememberSettings
+import com.djransom.crewsync.util.parsePhaseColor
 import dev.gitlive.firebase.Firebase
 import dev.gitlive.firebase.firestore.firestore
 import dev.gitlive.firebase.firestore.where
@@ -149,6 +153,14 @@ fun ScheduleContent(
     project: Project? = null,              // for the Today view
     logs: List<DailyLog> = emptyList()
 ) {
+    // The timeline's name-column width and row height, as they were last left on this device.
+    val settings = rememberSettings()
+    remember(timelineState) {
+        timelineState.resizeNames(settings.getString(KEY_TIMELINE_NAME_WIDTH, "").toFloatOrNull())
+        timelineState.resizeRows(settings.getString(KEY_TIMELINE_ROW_HEIGHT, "").toFloatOrNull())
+    }
+    LaunchedEffect(timelineState.nameWidth) { settings.putString(KEY_TIMELINE_NAME_WIDTH, timelineState.nameWidth?.toString() ?: "") }
+    LaunchedEffect(timelineState.rowHeight) { settings.putString(KEY_TIMELINE_ROW_HEIGHT, timelineState.rowHeight?.toString() ?: "") }
     var viewName by rememberSaveable { mutableStateOf(initialView.name) }
     val view = ScheduleView.entries.firstOrNull { it.name == viewName } ?: ScheduleView.Timeline
     // The look-ahead's settings: this week, two or three weeks; by day or by trade.
@@ -396,6 +408,19 @@ private fun ScheduleToolbar(
                 onClick = { timeline.fit() }, label = { Text(t("Fit")) },
                 leadingIcon = { Icon(Icons.Default.FitScreen, contentDescription = null, modifier = Modifier.size(AssistChipDefaults.IconSize)) }
             )
+            // Row height: shorter / taller. The name column's width is changed by dragging its edge on the timeline.
+            Spacer(Modifier.width(4.dp))
+            val rows = timeline.rowHeight ?: TIMELINE_STANDARD_ROW
+            IconButton(onClick = { timeline.resizeRows(rows - TIMELINE_ROW_STEP) }, enabled = rows > TIMELINE_ROW_MIN) {
+                Icon(Icons.Default.UnfoldLess, contentDescription = t("Shorter rows"))
+            }
+            Text(t("Row height"), style = MaterialTheme.typography.labelLarge)
+            IconButton(onClick = { timeline.resizeRows(rows + TIMELINE_ROW_STEP) }, enabled = rows < TIMELINE_ROW_MAX) {
+                Icon(Icons.Default.UnfoldMore, contentDescription = t("Taller rows"))
+            }
+            if (timeline.nameWidth != null || timeline.rowHeight != null) {
+                AssistChip(onClick = { timeline.resetSize() }, label = { Text(t("Reset size")) })
+            }
         }
         if (view == ScheduleView.LookAhead) {
             Spacer(Modifier.width(12.dp))
@@ -461,6 +486,9 @@ fun ScheduleList(
         }
     }
 }
+
+/** The colour a phase's bar is drawn in: its own (or its trade's) if it has one, otherwise its status colour. */
+fun phaseBarColor(phase: SchedulePhase): Color = parsePhaseColor(phase.color)?.let { Color(it) } ?: phaseStatusColor(phase.status)
 
 /** The colour a phase is drawn in for its status: grey not started, blue in progress, green done, amber on hold. */
 fun phaseStatusColor(status: String): Color = when (status) {
@@ -602,3 +630,7 @@ internal fun ScheduleMessage(title: String, detail: String = "", modifier: Modif
         }
     }
 }
+
+// Where the timeline's hand-set sizes are kept on this device.
+private const val KEY_TIMELINE_NAME_WIDTH = "schedule_timeline_name_width"
+private const val KEY_TIMELINE_ROW_HEIGHT = "schedule_timeline_row_height"

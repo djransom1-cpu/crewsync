@@ -33,6 +33,8 @@
 const crypto = require("crypto");
 const express = require("express");
 const { z } = require("zod");
+const { registerPhoneTools } = require("./phone");
+const { registerGalleryTools } = require("./gallery");
 const { onRequest } = require("firebase-functions/v2/https");
 const { defineSecret } = require("firebase-functions/params");
 const { logger } = require("firebase-functions");
@@ -197,7 +199,50 @@ async function loadProjects(ctx) {
 
 async function findProject(ctx, query) {
   const projects = await loadProjects(ctx);
-  return resolveByName(projects, query, "project");
+  try {
+    return resolveByName(projects, query, "project");
+  } catch (e) {
+    if (!(e instanceof ToolError) || !e.message.startsWith("No project found")) throw e;
+    const elsewhere = await findProjectInOtherWorkspaces(ctx, query);
+    if (!elsewhere) throw e;
+    return elsewhere;
+  }
+}
+
+/**
+ * The connector's workspace choice lives on the login token, which every Claude chat on that
+ * connector shares - so one chat switching (or switching back) moves all of them (bug Nov 25:
+ * "Martin" not found because another chat had moved the connector to Dan's Apps). When a project
+ * isn't in the current workspace, look for it in the person's other workspaces: an exact name
+ * (or id) in exactly one of them is used, and this call works in that workspace. Partial names
+ * are not matched across workspaces, and two exact matches is an error that lists both.
+ */
+async function findProjectInOtherWorkspaces(ctx, query) {
+  const q = norm(query);
+  const id = String(query ?? "").trim();
+  const hits = [];
+  for (const envId of ctx.workspaceIds || []) {
+    if (envId === ctx.envId) continue;
+    const snap = await ctx.db.collection("projects").where("environmentId", "==", envId).get();
+    for (const d of snap.docs) {
+      const p = { ...d.data(), id: d.id, name: String(d.data().name ?? "").trim() };
+      if (p.id === id || norm(p.name) === q) hits.push({ envId, p });
+    }
+  }
+  if (hits.length === 0) return null;
+  const envName = async (envId) => {
+    try { const e = await ctx.db.collection("environments").doc(envId).get(); return (e.exists && e.data().name) || envId; } catch (_) { return envId; }
+  };
+  if (hits.length > 1) {
+    const where = await Promise.all(hits.map(async (h) => `${h.p.name} (id ${h.p.id}) in ${await envName(h.envId)}`));
+    throw new ToolError(`No project "${query}" in this workspace, and more than one in your others: ${where.join(", ")}. Use the id, or switch_workspace first.`);
+  }
+  const { envId, p } = hits[0];
+  ctx.envId = envId;
+  ctx.envName = await envName(envId);
+  ctx.followsApp = envId === ctx.appEnvId;
+  console.log(`[mcp] project "${p.name}" found in workspace ${envId}, not the connector's; using it for this call`);
+  return p;
 }
 
 /**
@@ -1036,7 +1081,11 @@ function buildServer(ctx) {
     async (a) => {
       const projects = await loadProjects(ctx);
       let projectId;
-      if (a.project) projectId = resolveByName(projects, a.project, "project").id;
+      if (a.project) {
+        const p = await findProject(ctx, a.project);
+        projectId = p.id;
+        if (!projects.some((x) => x.id === p.id)) projects.push(p);
+      }
       let tasks = await loadTasks(ctx, projectId);
       const pname = (id) => projects.find((p) => p.id === id)?.name ?? "(unknown project)";
       const doneFor = (t) => { const p = projects.find((x) => x.id === t.projectId); const last = (p?.buckets || []).slice(-1)[0]; return /^(done|completed?)$/i.test(t.status) || t.status === last; };
@@ -1249,7 +1298,7 @@ function buildServer(ctx) {
     },
     async (a) => {
       const projects = await loadProjects(ctx);
-      const targets = a.project ? [resolveByName(projects, a.project, "project")] : projects;
+      const targets = a.project ? [await findProject(ctx, a.project)] : projects;
       const from = a.afterDate ? parseDate(a.afterDate, ctx.tz) : Date.now();
       const to = a.beforeDate ? parseDate(a.beforeDate, ctx.tz, { endOfDay: true }) : from + 30 * 86400000;
       const out = [];
@@ -1863,6 +1912,9 @@ function buildServer(ctx) {
       return text(`Deleted contact "${c.name}".`);
     });
 
+  // ---- phone (Sierra Link): contacts, call log, texts - see phone.js -----------------------
+  registerPhoneTools({ reg, ctx, z, json, text, ToolError, norm, parseDate, fmtDateTime, loadContacts, resolveByName });
+
   // ---- files -------------------------------------------------------------------------------
   reg("list_files",
     "Files attached to a project (from the project's Files card), with folder names and download URLs.",
@@ -1982,6 +2034,20 @@ function buildServer(ctx) {
     recentAdditions: log.entries.slice(-5).map((e) => ({ by: e.by, at: fmtDateTime(e.at, ctx.tz), source: e.source, text: e.text })),
   });
 
+  // Short reply for the tools that change a log: what changed and how many lines each section now has.
+  // The whole log is only sent by get_daily_log, so a chat that adds to the log doesn't fill up with it.
+  const logShort = (log, projectName, extra) => {
+    const nowHas = Object.fromEntries(dailyReport.SECTIONS.map(([k]) => [k, log[k].length]).filter(([, n]) => n));
+    return {
+      project: projectName, date: log.date, ...extra,
+      nowHas: Object.keys(nowHas).length ? nowHas : undefined,
+      notes: log.notes ? "yes" : undefined,
+      photos: log.photos.length || undefined,
+      pdf: log.pdfUrl ? (log.pdfBuiltAt >= log.updatedAt ? "current" : "stale") : "none",
+      note: "Use get_daily_log to see the whole day.",
+    };
+  };
+
   reg("get_daily_log",
     "The daily log / daily report for a project on one day: weather, crew & subs on site, work completed, deliveries & inspections, issues & delays, plan for tomorrow, notes, photos. Defaults to today.",
     { project: z.string().describe("Project name or ID"), date: z.string().optional().describe("YYYY-MM-DD, 'today' (default) or 'yesterday'") },
@@ -2027,8 +2093,11 @@ function buildServer(ctx) {
       const add = Object.fromEntries(sectionKeys.filter((k) => Array.isArray(a[k]) && a[k].length).map((k) => [k, a[k]]));
       if (!Object.keys(add).length && !a.notes && !a.weather) throw new ToolError("Nothing to add — pass at least one section, notes, or weather.");
       const { log, changed } = await dailyReport.upsertLog(ctx.db, { projectId: p.id, project: p, date, by: ctx.email, source: a.source || "claude", add, notes: a.notes, weather: a.weather, rawText: a.rawText });
-      return json({ added: changed, ...logView(log, p.name) });
+      return json(logShort(log, p.name, { added: changed.length ? changed : "nothing new (all duplicates)" }));
     });
+
+  // ---- phone gallery -> daily log photos (see gallery.js) ----------------------------------
+  registerGalleryTools({ reg, ctx, z, json, ToolError, findProject, resolveLogDate, parseDate, fmtDateTime });
 
   reg("set_daily_log_section",
     `Replace one whole section of a day's log with a new list of lines (use when the person asks to rewrite or remove items; add_to_daily_log is the normal way to add). ${sectionDoc}.`,
@@ -2040,7 +2109,7 @@ function buildServer(ctx) {
       const p = await findProject(ctx, a.project);
       const date = resolveLogDate(a.date);
       const { log } = await dailyReport.upsertLog(ctx.db, { projectId: p.id, project: p, date, by: ctx.email, source: "claude", replace: { [a.section]: a.lines } });
-      return json({ replaced: a.section, ...logView(log, p.name) });
+      return json(logShort(log, p.name, { replaced: a.section }));
     });
 
   reg("daily_report_pdf",
@@ -2239,7 +2308,7 @@ function buildApp(db) {
 // Built lazily on first request, not at module load - defineSecret's .value() isn't populated
 // during Firebase's deploy-time source analysis, only inside a live request.
 let app;
-const crewsyncMcp = onRequest({ secrets: [MCP_AUTH_TOKEN], invoker: "public", timeoutSeconds: 120 }, (req, res) => {
+const crewsyncMcp = onRequest({ secrets: [MCP_AUTH_TOKEN], invoker: "public", timeoutSeconds: 120, memory: "512MiB" }, (req, res) => {
   if (!app) app = buildApp(getFirestore());
   app(req, res);
 });
