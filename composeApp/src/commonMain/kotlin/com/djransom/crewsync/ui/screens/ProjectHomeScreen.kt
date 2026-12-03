@@ -51,7 +51,9 @@ fun ProjectHomeScreen(
     val cardOrder = (if ("Notes" in project.cardOrder) project.cardOrder else project.cardOrder + "Notes")
         .let { if ("Daily Log" in it) it else it + "Daily Log" } // same fallback for the Daily Log card
         .let { if ("Schedule" in it) it else it + "Schedule" }   // and for the Schedule card
-    val cardSizes = project.cardSizes
+    // Half-width by default for the short cards (the Dec 2026 layout); a size the project has saved wins.
+    val defaultSizes = mapOf("Tasks" to "Small", "Calendar" to "Small", "Team" to "Small", "Files" to "Small", "Notes" to "Small")
+    val cardSizes = defaultSizes + project.cardSizes
 
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
@@ -168,22 +170,25 @@ fun HomeCardWrapper(
                     letterSpacing = androidx.compose.ui.unit.TextUnit(0.6f, androidx.compose.ui.unit.TextUnitType.Sp),
                     modifier = Modifier.padding(start = 8.dp)
                 )
+                // Resize / move controls stay quiet (outline grey) so the label reads clean
+                val quiet = MaterialTheme.colorScheme.outline
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { onResize(if (size == "Large") "Small" else "Large") }, modifier = Modifier.size(28.dp)) {
                         Icon(
                             Icons.Default.Build, 
                             contentDescription = t("Resize"), 
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(14.dp),
+                            tint = quiet
                         )
                     }
                     if (!isFirst) {
                         IconButton(onClick = onMoveUp, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = t("Move up"), modifier = Modifier.size(16.dp), tint = quiet)
                         }
                     }
                     if (!isLast) {
                         IconButton(onClick = onMoveDown, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = t("Move down"), modifier = Modifier.size(16.dp), tint = quiet)
                         }
                     }
                 }
@@ -226,19 +231,19 @@ fun WeatherCard(location: String) {
         else -> {
             val w = weather!!
             Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.WbSunny,
+                    contentDescription = null,
+                    modifier = Modifier.size(40.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(14.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("${w.currentTempF}°F", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                    Text(w.shortForecast, style = MaterialTheme.typography.bodyMedium)
+                    Text("${w.currentTempF}° · ${w.shortForecast}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (w.highF != null && w.lowF != null) {
-                        Text(t("High: {0}° Low: {1}°", w.highF, w.lowF), style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                        Text(t("H {0}° / L {1}°", w.highF, w.lowF), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                Icon(
-                    Icons.Default.Star,
-                    contentDescription = null,
-                    modifier = Modifier.size(48.dp),
-                    tint = Color(0xFFFFD600)
-                )
             }
         }
     }
@@ -255,17 +260,15 @@ fun CalendarSummaryCard(appointments: List<Appointment>, tasks: List<Task>) {
             Text(t("No upcoming events."), style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
         } else {
             upcomingAppts.forEach { appt ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.DateRange, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text(appt.title, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                Row(verticalAlignment = Alignment.Top) {
+                    Text(formatShortWhen(appt.startDate, appt.isAllDay), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.width(64.dp))
+                    Text(appt.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             upcomingTasks.forEach { task ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.secondary)
-                    Spacer(Modifier.width(8.dp))
-                    Text(task.title, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                Row(verticalAlignment = Alignment.Top) {
+                    Text(formatShortWhen(task.dueDate!!, true), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.secondary, modifier = Modifier.width(64.dp))
+                    Text(task.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -276,15 +279,28 @@ fun CalendarSummaryCard(appointments: List<Appointment>, tasks: List<Task>) {
 fun TasksSummaryCard(tasks: List<Task>) {
     val total = tasks.size
     val done = tasks.count { it.status.trim().lowercase() in setOf("done", "completed", "complete", "finished", "closed") }
+    val open = total - done
+    val top = tasks.count { it.status.trim().lowercase() == "top priority" && it.status.trim().lowercase() !in setOf("done", "completed") }
 
     Column {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text("$open", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (top > 0) t("open · {0} top priority", top) else t("open"),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 4.dp)
+            )
+        }
+        Spacer(Modifier.height(6.dp))
         val progress = if (total > 0) done.toFloat() / total.toFloat() else 0f
         LinearProgressIndicator(
             progress = { progress },
-            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+            trackColor = MaterialTheme.colorScheme.surfaceVariant
         )
-        Spacer(Modifier.height(8.dp))
-        Text(t("{0} / {1} Tasks Done", done, total), style = MaterialTheme.typography.bodySmall)
+        Spacer(Modifier.height(6.dp))
+        Text(t("{0} / {1} Tasks Done", done, total), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
         Spacer(Modifier.height(8.dp))
         tasks.filter { it.status != "Done" }.take(2).forEach { task ->
@@ -391,24 +407,24 @@ fun DailyLogSummaryCard(logs: List<DailyLog>, userMap: Map<String, String>) {
             val w = todays.weatherLine()
             if (w.isNotBlank()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.WbSunny, contentDescription = null, modifier = Modifier.size(12.dp), tint = Color.Gray)
-                    Spacer(Modifier.width(4.dp))
-                    Text(w, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Default.WbSunny, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(6.dp))
+                    Text(w, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (todays.isEmpty()) {
-                Text(t("Nothing logged for today yet."), style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
+                Text(t("Nothing logged for today yet."), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 val items = todays.crewOnSite.size + todays.workCompleted.size + todays.deliveriesInspections.size + todays.issuesDelays.size + todays.tomorrowPlan.size
-                Text(t("Today: {0} item(s)", items) + (if (todays.photos.isNotEmpty()) " · " + t("{0} photo(s) attached", todays.photos.size) else ""), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
-                todays.workCompleted.firstOrNull()?.let { Text("• $it", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                if (todays.contributors.isNotEmpty()) Text(t("By {0}", todays.contributors.joinToString(", ") { userMap[it] ?: it }), style = MaterialTheme.typography.labelSmall, color = Color.Gray, maxLines = 1)
+                Text(t("Today: {0} item(s)", items) + (if (todays.photos.isNotEmpty()) " · " + t("{0} photo(s) attached", todays.photos.size) else ""), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                todays.workCompleted.firstOrNull()?.let { Text("• $it", style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                if (todays.contributors.isNotEmpty()) Text(t("By {0}", todays.contributors.joinToString(", ") { userMap[it] ?: it }), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
         } else {
-            Text(t("Nothing logged for today yet."), style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
+            Text(t("Nothing logged for today yet."), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (latest != null && latest.date != today) {
-            Text(t("Last report: {0}", formatLogDate(latest.date)), style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+            Text(t("Last report: {0}", formatLogDate(latest.date)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -452,6 +468,18 @@ fun ScheduleSummaryCard(project: Project, phases: List<SchedulePhase>, tasks: Li
                 color = if ((slip ?: 0) > 0) MaterialTheme.colorScheme.error else Color.Gray, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
+}
+
+/** "Tue 9:00" for a timed appointment, "Mon 12/30" for an all-day one or a task due date. */
+private fun formatShortWhen(timestamp: Long, allDay: Boolean): String {
+    val dt = Instant.fromEpochMilliseconds(timestamp).toLocalDateTime(TimeZone.currentSystemDefault())
+    val wd = when (dt.dayOfWeek) {
+        kotlinx.datetime.DayOfWeek.MONDAY -> t("Mon"); kotlinx.datetime.DayOfWeek.TUESDAY -> t("Tue"); kotlinx.datetime.DayOfWeek.WEDNESDAY -> t("Wed")
+        kotlinx.datetime.DayOfWeek.THURSDAY -> t("Thu"); kotlinx.datetime.DayOfWeek.FRIDAY -> t("Fri"); kotlinx.datetime.DayOfWeek.SATURDAY -> t("Sat"); else -> t("Sun")
+    }
+    if (allDay) return "$wd ${numericDate(dt.monthNumber, dt.dayOfMonth)}"
+    val h12 = if (dt.hour % 12 == 0) 12 else dt.hour % 12
+    return "$wd $h12:${dt.minute.toString().padStart(2, '0')}"
 }
 
 private fun formatShortDate(timestamp: Long): String {

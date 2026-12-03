@@ -3,6 +3,9 @@ package com.djransom.crewsync.i18n
 // Generated from the English wording used in t("…") calls. Keys are the English text exactly as written in the code.
 
 internal val translationsPl: Map<String, String> = mapOf(
+    "H {0}° / L {1}°" to "Maks. {0}° / min. {1}°",
+    "open · {0} top priority" to "otwartych · {0} priorytetowych",
+    "open" to "otwartych",
     "{0} phase(s) behind" to "Opóźnione etapy: {0}",
     "Where we stand" to "Gdzie jesteśmy",
     "Next up" to "Następne",
@@ -742,6 +745,9 @@ internal val translationsPl: Map<String, String> = mapOf(
 )
 
 internal val translationsNl: Map<String, String> = mapOf(
+    "H {0}° / L {1}°" to "H {0}° / L {1}°",
+    "open · {0} top priority" to "open · {0} topprioriteit",
+    "open" to "open",
     "{0} phase(s) behind" to "{0} fase(n) achter",
     "Where we stand" to "Waar we staan",
     "Next up" to "Hierna",
@@ -1481,6 +1487,9 @@ internal val translationsNl: Map<String, String> = mapOf(
 )
 
 internal val translationsFr: Map<String, String> = mapOf(
+    "H {0}° / L {1}°" to "Max {0}° / min {1}°",
+    "open · {0} top priority" to "ouvertes · {0} prioritaires",
+    "open" to "ouvertes",
     "{0} phase(s) behind" to "{0} phase(s) en retard",
     "Where we stand" to "Où nous en sommes",
     "Next up" to "À venir",
@@ -2220,6 +2229,9 @@ internal val translationsFr: Map<String, String> = mapOf(
 )
 
 internal val translationsDe: Map<String, String> = mapOf(
+    "H {0}° / L {1}°" to "H {0}° / T {1}°",
+    "open · {0} top priority" to "offen · {0} mit Top-Priorität",
+    "open" to "offen",
     "{0} phase(s) behind" to "{0} Phase(n) im Verzug",
     "Where we stand" to "Wo wir stehen",
     "Next up" to "Als Nächstes",
